@@ -313,16 +313,17 @@ jobs:
           import android.app.Activity;
           import android.app.AndroidAppHelper;
           import android.app.Application;
-          import android.content.pm.ApplicationInfo;
           import android.graphics.Color;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Process;
           import android.view.Gravity;
           import android.view.ViewGroup;
           import android.widget.Button;
           import android.widget.FrameLayout;
           import android.widget.Toast;
           import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.IXposedHookZygoteInit;
           import de.robv.android.xposed.XC_MethodHook;
           import de.robv.android.xposed.XposedBridge;
           import de.robv.android.xposed.XposedHelpers;
@@ -330,12 +331,11 @@ jobs:
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.InputStream;
-          import java.util.ArrayList;
-          import java.util.List;
           import java.util.zip.ZipEntry;
           import java.util.zip.ZipFile;
 
-          public class MainHook implements IXposedHookLoadPackage {
+          public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
+              private static String modulePath;
               private boolean autoIncubate = false;
               private boolean nativeLoaded = false;
               private Button toggleButton;
@@ -344,6 +344,11 @@ jobs:
               private native void startNativeLoop();
               private native void stopNativeLoop();
               private native void initNativeHooks();
+
+              @Override
+              public void initZygote(StartupParam startupParam) throws Throwable {
+                  modulePath = startupParam.modulePath;
+              }
 
               @Override
               public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
@@ -375,71 +380,57 @@ jobs:
                   } catch (Throwable t) { XposedBridge.log(t); }
               }
 
-              private boolean loadNativeLibrary(LoadPackageParam lpparam) {
+              private File resolveOutputDir(LoadPackageParam lpparam) {
+                  if (lpparam.appInfo != null && lpparam.appInfo.dataDir != null) {
+                      File dir = new File(lpparam.appInfo.dataDir, "files/mgg_libs");
+                      if (dir.exists() || dir.mkdirs()) return dir;
+                  }
                   Application app = AndroidAppHelper.currentApplication();
-                  List<String> apkCandidates = new ArrayList<>();
-
-                  try {
-                      if (app != null) {
-                          ApplicationInfo modInfo = app.getPackageManager().getApplicationInfo("com.mgg.incubator", 0);
-                          if (modInfo.nativeLibraryDir != null) {
-                              File soFile = new File(modInfo.nativeLibraryDir, "libmgg.so");
-                              if (soFile.exists()) {
-                                  System.load(soFile.getAbsolutePath());
-                                  XposedBridge.log("MGG: Loaded from module nativeLibraryDir");
-                                  return true;
-                              }
-                          }
-                          if (modInfo.sourceDir != null) apkCandidates.add(modInfo.sourceDir);
-                      }
-                  } catch (Throwable t) {
-                      XposedBridge.log("MGG: Module lookup warning: " + t.toString());
-                  }
-
-                  if (lpparam.appInfo != null) {
-                      if (lpparam.appInfo.sourceDir != null) apkCandidates.add(lpparam.appInfo.sourceDir);
-                      if (lpparam.appInfo.splitSourceDirs != null) {
-                          for (String split : lpparam.appInfo.splitSourceDirs) {
-                              if (split != null) apkCandidates.add(split);
-                          }
-                      }
-                  }
-
                   if (app != null) {
-                      for (String apkPath : apkCandidates) {
-                          if (extractAndLoadFromApk(app, apkPath)) return true;
-                      }
+                      File dir = new File(app.getFilesDir(), "mgg_libs");
+                      if (dir.exists() || dir.mkdirs()) return dir;
                   }
-
-                  return false;
+                  return null;
               }
 
-              private boolean extractAndLoadFromApk(Application app, String apkPath) {
-                  File outDir = new File(app.getFilesDir(), "mgg_libs");
-                  if (!outDir.exists() && !outDir.mkdirs()) return false;
+              private boolean loadNativeLibrary(LoadPackageParam lpparam) {
+                  if (modulePath == null) {
+                      XposedBridge.log("MGG: modulePath null");
+                      return false;
+                  }
+                  File outDir = resolveOutputDir(lpparam);
+                  if (outDir == null) {
+                      XposedBridge.log("MGG: cannot resolve output dir");
+                      return false;
+                  }
+                  String[] abis = Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS;
 
-                  String[] abis = Build.SUPPORTED_ABIS;
-                  if (abis == null || abis.length == 0) abis = new String[]{"arm64-v8a", "armeabi-v7a", "x86_64"};
-
-                  try (ZipFile zipFile = new ZipFile(apkPath)) {
+                  try (ZipFile zip = new ZipFile(modulePath)) {
                       for (String abi : abis) {
-                          ZipEntry entry = zipFile.getEntry("lib/" + abi + "/libmgg.so");
-                          if (entry != null) {
-                              File extractedSo = new File(outDir, "libmgg_" + abi + ".so");
-                              try (InputStream in = zipFile.getInputStream(entry); FileOutputStream out = new FileOutputStream(extractedSo)) {
-                                  byte[] buf = new byte[8192];
-                                  int len;
-                                  while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
-                              }
-                              extractedSo.setReadable(true, false);
-                              extractedSo.setExecutable(true, false);
-                              System.load(extractedSo.getAbsolutePath());
-                              XposedBridge.log("MGG: Loaded extracted (" + abi + ") from " + apkPath);
-                              return true;
+                          ZipEntry entry = zip.getEntry("lib/" + abi + "/libmgg.so");
+                          if (entry == null) continue;
+
+                          File out = new File(outDir, "libmgg_" + abi + ".so");
+                          if (out.exists()) {
+                              out.setWritable(true, true);
+                              out.delete();
                           }
+                          try (InputStream in = zip.getInputStream(entry); FileOutputStream fos = new FileOutputStream(out)) {
+                              byte[] buf = new byte[8192];
+                              int len;
+                              while ((len = in.read(buf)) > 0) fos.write(buf, 0, len);
+                          }
+                          out.setReadable(true, false);
+                          out.setExecutable(true, false);
+                          out.setReadOnly();
+
+                          System.load(out.getAbsolutePath());
+                          XposedBridge.log("MGG: loaded " + out);
+                          return true;
                       }
+                      XposedBridge.log("MGG: no libmgg.so for ABIs in " + modulePath);
                   } catch (Throwable t) {
-                      XposedBridge.log("MGG: Extract/load error: " + t.toString());
+                      XposedBridge.log(t);
                   }
                   return false;
               }
