@@ -127,6 +127,7 @@ jobs:
           #include <cstdint>
           #include <sys/mman.h>
           #include <cstring>
+          #include <cstdio>
 
           #define LOG_TAG "MGG_NATIVE"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -228,10 +229,53 @@ jobs:
               return nullptr;
           }
 
+          void* findGameLibrary() {
+              void* handle = dlopen("libmutants_android_game.so", RTLD_NOW);
+              if (handle) {
+                  LOGI("dlopen succeeded with default name");
+                  return handle;
+              }
+
+              FILE* maps = fopen("/proc/self/maps", "r");
+              if (!maps) {
+                  LOGW("Cannot open /proc/self/maps");
+                  return nullptr;
+              }
+
+              char line[512];
+              char foundPath[512] = {0};
+              while (fgets(line, sizeof(line), maps)) {
+                  if (strstr(line, "mutants_android_game") || strstr(line, "libmutants")) {
+                      char* slash = strchr(line, '/');
+                      if (slash) {
+                          char* newline = strchr(slash, '\n');
+                          if (newline) *newline = '\0';
+                          strncpy(foundPath, slash, sizeof(foundPath) - 1);
+                          break;
+                      }
+                  }
+              }
+              fclose(maps);
+
+              if (foundPath[0] == '\0') {
+                  LOGW("Could not find game lib path in /proc/self/maps");
+                  return nullptr;
+              }
+
+              LOGI("Found game lib path: %s", foundPath);
+              handle = dlopen(foundPath, RTLD_NOW);
+              if (handle) {
+                  LOGI("dlopen succeeded with path");
+                  return handle;
+              }
+              LOGW("dlopen with path failed: %s", dlerror());
+              return nullptr;
+          }
+
           void initHooksInternal() {
               if (hooksInitialized.load()) return;
 
-              void* handle = dlopen("libmutants_android_game.so", RTLD_NOW);
+              void* handle = findGameLibrary();
               if (!handle) {
                   LOGW("Failed to dlopen game lib");
                   return;
@@ -400,7 +444,7 @@ jobs:
                   }
                   File outDir = resolveOutputDir(lpparam);
                   if (outDir == null) {
-                      XposedBridge.log("MGG: cannot resolve output dir");
+                      XposedBridge.log("MGG: cannot create mgg_libs dir");
                       return false;
                   }
                   String[] abis = Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS;
