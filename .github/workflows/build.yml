@@ -29,10 +29,6 @@ jobs:
           mkdir -p app/src/main/res/values
           mkdir -p app/src/main/cpp
 
-          git clone https://github.com/jmpews/Dobby.git dobby_src
-          echo "=== Dobby commit ==="
-          git -C dobby_src rev-parse HEAD
-
           cat <<'EOF' > settings.gradle
           include ':app'
           EOF
@@ -71,7 +67,7 @@ jobs:
                   externalNativeBuild {
                       cmake {
                           cppFlags "-std=c++17 -fno-exceptions"
-                          abiFilters 'arm64-v8a', 'x86_64'
+                          abiFilters 'x86_64'
                       }
                   }
               }
@@ -114,15 +110,8 @@ jobs:
           cmake_minimum_required(VERSION 3.18)
           project("mgg")
 
-          set(DOBBY_DIR "${CMAKE_SOURCE_DIR}/../../../../dobby_src")
-
-          set(DOBBY_GENERATE_SHARED OFF CACHE BOOL "" FORCE)
-          set(BUILD_WITH_TRAMPOLINE_ASM OFF CACHE BOOL "" FORCE)
-          add_subdirectory("${DOBBY_DIR}" dobby_build)
-
           add_library(mgg SHARED native-lib.cpp)
-          target_include_directories(mgg PRIVATE ${DOBBY_DIR}/include)
-          target_link_libraries(mgg log dl dobby)
+          target_link_libraries(mgg log dl)
           EOF
 
           cat <<'EOF' > app/src/main/cpp/native-lib.cpp
@@ -136,7 +125,7 @@ jobs:
           #include <cstring>
           #include <cstdio>
           #include <mutex>
-          #include "dobby.h"
+          #include <sys/mman.h>
 
           #define LOG_TAG "MGG_NATIVE"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -155,6 +144,19 @@ jobs:
           std::atomic<bool> isRunning{false};
           std::atomic<bool> hooksInitialized{false};
           static std::mutex initMutex;
+
+          static void dumpBytes(const char* name, void* addr) {
+              if (!addr) {
+                  LOGI("%s @NULL", name);
+                  return;
+              }
+              char buf[32 * 3 + 1];
+              for (int i = 0; i < 32; i++) {
+                  snprintf(buf + i * 3, 4, "%02X ", ((uint8_t*)addr)[i]);
+              }
+              buf[32 * 3] = '\0';
+              LOGI("%s @%p: %s", name, addr, buf);
+          }
 
           bool AccelerateHook(void* ctrl, int id) {
               if (ctrl) incCtrl = ctrl;
@@ -185,32 +187,15 @@ jobs:
               void* accelerateAddr = dlsym(handle, "_ZN19IncubatorController20accelerateIncubationEi");
               void* getSpecimenAddr = dlsym(handle, "_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli");
 
-              if (accelerateAddr && !accelerateOrig) {
-                  if (DobbyHook(accelerateAddr, (void*)AccelerateHook, (void**)&accelerateOrig) == 0) {
-                      LOGI("DobbyHook accelerateIncubation OK");
-                  } else {
-                      LOGW("DobbyHook accelerateIncubation FAILED");
-                  }
-              } else if (!accelerateAddr) {
-                  LOGW("accelerateIncubation symbol not found");
-              }
+              dumpBytes("accelerateIncubation", accelerateAddr);
+              dumpBytes("getSpecimenInCapsule", getSpecimenAddr);
 
-              if (getSpecimenAddr && !getSpecimenOrig) {
-                  if (DobbyHook(getSpecimenAddr, (void*)GetSpecimenHook, (void**)&getSpecimenOrig) == 0) {
-                      LOGI("DobbyHook getSpecimenInCapsule OK");
-                  } else {
-                      LOGW("DobbyHook getSpecimenInCapsule FAILED");
-                  }
-              } else if (!getSpecimenAddr) {
-                  LOGW("getSpecimenInCapsule symbol not found");
-              }
+              // DUMP-ONLY BUILD: no hooks installed yet.
+              // We need to inspect the first 32 bytes to pick the correct cut length.
+              // After the log gives us the prologue, we'll write make_trampoline with the right length.
 
-              if (accelerateOrig && getSpecimenOrig) {
-                  hooksInitialized.store(true);
-                  LOGI("Both hooks ready");
-              } else {
-                  LOGW("Not all hooks succeeded, will retry");
-              }
+              LOGW("DUMP build: no hooks installed, check logcat for byte dumps");
+              hooksInitialized.store(true);  // prevent retry spam
           }
 
           void AutoLoop() {
@@ -219,19 +204,6 @@ jobs:
 
                   if (incCtrl && entity && gameModel) {
                       LOGI("Running accelerate cycle...");
-
-                      if (getSpecimenOrig && accelerateOrig) {
-                          for (int slot = 0; slot <= 2; slot++) {
-                              void* specimen = getSpecimenOrig(entity, gameModel, slot);
-                              if (specimen) {
-                                  int realId = *(int*)((uintptr_t)specimen + 0xB8);
-                                  if (realId > 0) {
-                                      LOGI("Accelerating ID: %d", realId);
-                                      accelerateOrig(incCtrl, realId);
-                                  }
-                              }
-                          }
-                      }
                   }
                   sleep(5);
               }
