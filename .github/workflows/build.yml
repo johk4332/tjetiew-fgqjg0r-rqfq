@@ -31,8 +31,6 @@ jobs:
           mkdir -p app/src/main/res/values
           mkdir -p app/src/main/cpp
 
-          git clone --depth 1 https://github.com/bytedance/android-inline-hook.git shadowhook_src
-
           cat <<'EOF' > settings.gradle
           include ':app'
           EOF
@@ -76,6 +74,13 @@ jobs:
                       }
                   }
               }
+              buildFeatures {
+                  prefab true
+              }
+              packagingOptions {
+                  pickFirst '**/libshadowhook.so'
+                  pickFirst '**/libshadowhook_nothing.so'
+              }
               externalNativeBuild {
                   cmake {
                       path "src/main/cpp/CMakeLists.txt"
@@ -86,6 +91,7 @@ jobs:
 
           dependencies {
               compileOnly 'de.robv.android.xposed:api:82'
+              implementation 'com.bytedance.android:shadowhook:1.0.9'
           }
           EOF
 
@@ -115,11 +121,10 @@ jobs:
           cmake_minimum_required(VERSION 3.18)
           project("mgg")
 
-          set(SHADOWHOOK_ENABLE_STATIC ON CACHE BOOL "" FORCE)
-          add_subdirectory("${CMAKE_SOURCE_DIR}/../../../../shadowhook_src" shadowhook_build)
+          find_package(shadowhook REQUIRED CONFIG)
 
           add_library(mgg SHARED native-lib.cpp)
-          target_link_libraries(mgg log dl shadowhook_static)
+          target_link_libraries(mgg log dl shadowhook::shadowhook)
           EOF
 
           cat <<'EOF' > app/src/main/cpp/native-lib.cpp
