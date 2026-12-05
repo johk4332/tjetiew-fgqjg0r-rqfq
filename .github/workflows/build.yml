@@ -126,6 +126,7 @@ jobs:
           #include <cstdint>
           #include <cstring>
           #include <cstdio>
+          #include <cerrno>
           #include <mutex>
           #include <sys/mman.h>
 
@@ -133,8 +134,8 @@ jobs:
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
           #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
-          typedef bool (*Accelerate_t)(void*, int);
-          typedef void* (*GetSpecimen_t)(void*, void*, int);
+          typedef bool  (*Accelerate_t)(void* self, int id);
+          typedef void* (*GetSpecimen_t)(void* self, void* ent, void* game, int slot);
 
           Accelerate_t accelerateOrig = nullptr;
           GetSpecimen_t getSpecimenOrig = nullptr;
@@ -148,12 +149,7 @@ jobs:
           std::atomic<int> loopGen{0};
           static std::mutex initMutex;
 
-          struct SymQuery {
-              const char* lib;
-              const char* sym;
-              void* result;
-              bool libFound;
-          };
+          struct SymQuery { const char* lib; const char* sym; void* result; bool libFound; };
 
           static int phdrCb(struct dl_phdr_info* info, size_t, void* data) {
               SymQuery* q = (SymQuery*)data;
@@ -201,32 +197,62 @@ jobs:
               return q.result;
           }
 
-          static void dumpBytes(const char* name, void* addr) {
-              if (!addr) {
-                  LOGI("%s @NULL", name);
-                  return;
-              }
-              char buf[32 * 3 + 1];
-              for (int i = 0; i < 32; i++) {
-                  snprintf(buf + i * 3, 4, "%02X ", ((uint8_t*)addr)[i]);
-              }
-              buf[32 * 3] = '\0';
-              LOGI("%s @%p: %s", name, addr, buf);
+          static void writeJump(uint8_t* at, uintptr_t dest) {
+              at[0] = 0x48; at[1] = 0xB8;
+              memcpy(at + 2, &dest, 8);
+              at[10] = 0xFF; at[11] = 0xE0;
           }
 
-          bool AccelerateHook(void* ctrl, int id) {
-              if (ctrl) incCtrl = ctrl;
-              if (accelerateOrig) return accelerateOrig(ctrl, id);
-              return false;
+          static bool installHook(const char* name, void* target, void* replacement,
+                                  const uint8_t* expected, size_t cut, void** origOut) {
+              const size_t JMP = 12;
+              if (!target) { LOGW("%s: symbol not found", name); return false; }
+              if (memcmp(target, expected, cut) != 0) {
+                  LOGW("%s: prologue mismatch (game updated?), not patching", name);
+                  return false;
+              }
+
+              uint8_t* tramp = (uint8_t*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+              if (tramp == MAP_FAILED) { LOGW("%s: trampoline mmap failed errno=%d", name, errno); return false; }
+              memcpy(tramp, target, cut);
+              writeJump(tramp + cut, (uintptr_t)target + cut);
+              __builtin___clear_cache((char*)tramp, (char*)tramp + cut + JMP);
+
+              uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
+              uintptr_t start = (uintptr_t)target & ~(ps - 1);
+              uintptr_t end = ((uintptr_t)target + cut + ps - 1) & ~(ps - 1);
+              if (mprotect((void*)start, end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                  LOGW("%s: mprotect RWX failed errno=%d", name, errno);
+                  munmap(tramp, 4096);
+                  return false;
+              }
+              writeJump((uint8_t*)target, (uintptr_t)replacement);
+              if (cut > JMP) memset((uint8_t*)target + JMP, 0x90, cut - JMP);
+              __builtin___clear_cache((char*)target, (char*)target + cut);
+              mprotect((void*)start, end - start, PROT_READ | PROT_EXEC);
+
+              *origOut = tramp;
+              LOGI("%s hooked", name);
+              return true;
           }
 
-          void* GetSpecimenHook(void* ent, void* game, int slot) {
-              if (ent && game) {
+          bool AccelerateHook(void* self, int id) {
+              if (self) {
+                  if (!incCtrl) LOGI("Captured IncubatorController %p", self);
+                  incCtrl = self;
+              }
+              return accelerateOrig ? accelerateOrig(self, id) : false;
+          }
+
+          void* GetSpecimenHook(void* self, void* ent, void* game, int slot) {
+              if (self && ent && game) {
+                  if (!entity) LOGI("Captured entity %p, gameModel %p", ent, game);
+                  incCtrl = self;
                   entity = ent;
                   gameModel = game;
               }
-              if (getSpecimenOrig) return getSpecimenOrig(ent, game, slot);
-              return nullptr;
+              return getSpecimenOrig ? getSpecimenOrig(self, ent, game, slot) : nullptr;
           }
 
           void initHooksInternal() {
@@ -234,27 +260,48 @@ jobs:
               if (hooksInitialized.load()) return;
 
               bool found = false;
-              void* accelerateAddr = findGameSymbol("_ZN19IncubatorController20accelerateIncubationEi", &found);
+              void* accelAddr = findGameSymbol("_ZN19IncubatorController20accelerateIncubationEi", &found);
               if (!found) {
                   LOGW("Game lib not mapped yet, will retry");
                   return;
               }
-              void* getSpecimenAddr = findGameSymbol("_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli", nullptr);
-              LOGI("Found game lib via dl_iterate_phdr");
+              void* specAddr = findGameSymbol("_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli", nullptr);
 
-              dumpBytes("accelerateIncubation", accelerateAddr);
-              dumpBytes("getSpecimenInCapsule", getSpecimenAddr);
+              static const uint8_t ACCEL_PROLOGUE[12] = {
+                  0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54 };
+              static const uint8_t SPEC_PROLOGUE[18] = {
+                  0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,
+                  0x48,0x81,0xEC,0x60,0x01,0x00,0x00 };
 
-              LOGW("DUMP build: no hooks installed, check logcat for byte dumps");
-              hooksInitialized.store(true);
+              if (!accelerateOrig)
+                  installHook("accelerateIncubation", accelAddr, (void*)AccelerateHook,
+                              ACCEL_PROLOGUE, sizeof(ACCEL_PROLOGUE), (void**)&accelerateOrig);
+              if (!getSpecimenOrig)
+                  installHook("getSpecimenInCapsule", specAddr, (void*)GetSpecimenHook,
+                              SPEC_PROLOGUE, sizeof(SPEC_PROLOGUE), (void**)&getSpecimenOrig);
+
+              if (accelerateOrig && getSpecimenOrig) {
+                  hooksInitialized.store(true);
+                  LOGI("Both hooks ready");
+              }
           }
 
           void AutoLoop(int gen) {
               while (isRunning.load() && loopGen.load() == gen) {
                   if (!hooksInitialized.load()) initHooksInternal();
 
-                  if (incCtrl && entity && gameModel) {
-                      LOGI("Running accelerate cycle...");
+                  if (incCtrl && entity && gameModel && getSpecimenOrig && accelerateOrig) {
+                      for (int slot = 0; slot <= 2; slot++) {
+                          void* specimen = getSpecimenOrig(incCtrl, entity, gameModel, slot);
+                          int realId = specimen ? *(int*)((uintptr_t)specimen + 0xB8) : -1;
+                          LOGI("slot %d specimen=%p id=%d", slot, specimen, realId);
+                          if (specimen && realId > 0) {
+                              LOGI("Accelerating slot %d id %d", slot, realId);
+                              accelerateOrig(incCtrl, realId);
+                          }
+                      }
+                  } else {
+                      LOGW("Waiting for pointers: incCtrl=%p entity=%p gameModel=%p", incCtrl, entity, gameModel);
                   }
                   sleep(5);
               }
