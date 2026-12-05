@@ -70,7 +70,7 @@ jobs:
                       cmake {
                           version "3.22.1"
                           cppFlags "-std=c++17 -fno-exceptions"
-                          abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
+                          abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64'
                       }
                   }
               }
@@ -376,7 +376,7 @@ jobs:
                   if (!outDir.exists() && !outDir.mkdirs()) return false;
 
                   String[] abis = Build.SUPPORTED_ABIS;
-                  if (abis == null || abis.length == 0) abis = new String[]{"arm64-v8a", "armeabi-v7a", "x86_64", "x86"};
+                  if (abis == null || abis.length == 0) abis = new String[]{"arm64-v8a", "armeabi-v7a", "x86_64"};
 
                   try (ZipFile zipFile = new ZipFile(apkPath)) {
                       for (String abi : abis) {
