@@ -1,7 +1,5 @@
 name: Build APK
-
 on: [push, workflow_dispatch]
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -44,7 +42,6 @@ jobs:
                   classpath 'com.android.tools.build:gradle:7.2.1'
               }
           }
-
           allprojects {
               repositories {
                   google()
@@ -70,6 +67,7 @@ jobs:
 
           dependencies {
               compileOnly 'de.robv.android.xposed:api:82'
+              implementation 'top.canyie.pine:core:0.2.6'
           }
           EOF
 
@@ -94,7 +92,8 @@ jobs:
           import android.app.Activity;
           import android.graphics.Color;
           import android.os.Bundle;
-          import android.util.Log;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.view.Gravity;
           import android.view.View;
           import android.view.ViewGroup;
@@ -106,26 +105,34 @@ jobs:
           import de.robv.android.xposed.XposedBridge;
           import de.robv.android.xposed.XposedHelpers;
           import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+          import top.canyie.pine.Pine;
+          import top.canyie.pine.callback.MethodHook;
 
           public class MainHook implements IXposedHookLoadPackage {
-              private static final String TAG = "MGG_INCUBATOR";
               private boolean autoIncubate = false;
               private Button toggleButton;
+              private Activity gameActivity;
+              private Handler handler = new Handler(Looper.getMainLooper());
+
+              private long incCtrl = 0;
+              private long entity = 0;
+              private long gameModel = 0;
 
               @Override
               public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
                   if (!"com.kobojo.mutants".equals(lpparam.packageName)) return;
                   if (!"com.kobojo.mutants".equals(lpparam.processName)) return;
 
-                  Log.i(TAG, "handleLoadPackage entered for com.kobojo.mutants");
-                  XposedBridge.log("MGG Incubator: handleLoadPackage entered");
+                  XposedBridge.log("MGG Incubator: Loading...");
 
                   XC_MethodHook attachHook = new XC_MethodHook() {
                       @Override
                       protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                           final Activity act = (Activity) param.thisObject;
-                          Log.i(TAG, "Activity lifecycle hook fired on: " + act.getClass().getName());
-                          XposedBridge.log("MGG Incubator: Hooked " + act.getClass().getName());
+                          if (gameActivity == act) return;
+                          gameActivity = act;
+
+                          initPineHooks();
 
                           act.runOnUiThread(new Runnable() {
                               @Override
@@ -142,37 +149,50 @@ jobs:
                           lpparam.classLoader
                       );
                       if (mutantsGameCls != null) {
-                          XposedHelpers.findAndHookMethod(
-                              mutantsGameCls,
-                              "onCreate",
-                              Bundle.class,
-                              attachHook
-                          );
-                          XposedHelpers.findAndHookMethod(
-                              mutantsGameCls,
-                              "onResume",
-                              attachHook
-                          );
-                          Log.i(TAG, "Hooked MutantsGame onCreate & onResume");
+                          XposedHelpers.findAndHookMethod(mutantsGameCls, "onCreate", Bundle.class, attachHook);
+                          XposedHelpers.findAndHookMethod(mutantsGameCls, "onResume", attachHook);
                       } else {
-                          Log.w(TAG, "MutantsGame class not found, hooking Activity.onResume");
-                          XposedHelpers.findAndHookMethod(
-                              Activity.class,
-                              "onResume",
-                              attachHook
-                          );
+                          XposedHelpers.findAndHookMethod(Activity.class, "onResume", attachHook);
                       }
                   } catch (Throwable t) {
-                      Log.e(TAG, "Error setting up hooks", t);
-                      XposedBridge.log("MGG Incubator error: " + Log.getStackTraceString(t));
+                      XposedBridge.log("MGG Incubator error: " + t.toString());
+                  }
+              }
+
+              private void initPineHooks() {
+                  if (incCtrl != 0 && entity != 0) return;
+                  
+                  try {
+                      Pine.ensureInitialized();
+                      
+                      Pine.hook(Pine.findSymbol("_ZN19IncubatorController20accelerateIncubationEi"), new MethodHook() {
+                          @Override
+                          public void beforeCall(Pine.CallFrame callFrame) {
+                              if (incCtrl == 0) {
+                                  incCtrl = callFrame.thisObject;
+                                  XposedBridge.log("MGG: Cached incCtrl " + incCtrl);
+                              }
+                          }
+                      });
+
+                      Pine.hook(Pine.findSymbol("_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli"), new MethodHook() {
+                          @Override
+                          public void beforeCall(Pine.CallFrame callFrame) {
+                              if (entity == 0 && (int)callFrame.args[2] >= 0 && (int)callFrame.args[2] <= 2) {
+                                  entity = callFrame.args[0];
+                                  gameModel = callFrame.args[1];
+                                  XposedBridge.log("MGG: Cached entity " + entity + " game " + gameModel);
+                              }
+                          }
+                      });
+                  } catch (Throwable t) {
+                      XposedBridge.log("MGG Pine error: " + t.toString());
                   }
               }
 
               private void attachButton(final Activity activity) {
                   try {
-                      if (toggleButton != null && toggleButton.getParent() != null) {
-                          return;
-                      }
+                      if (toggleButton != null && toggleButton.getParent() != null) return;
 
                       Button btn = new Button(activity);
                       btn.setText("MGG: OFF");
@@ -194,20 +214,36 @@ jobs:
                               autoIncubate = !autoIncubate;
                               toggleButton.setText(autoIncubate ? "MGG: ON" : "MGG: OFF");
                               toggleButton.setBackgroundColor(autoIncubate ? Color.GREEN : Color.RED);
-                              Toast.makeText(
-                                  activity,
-                                  "Auto-Incubator " + (autoIncubate ? "Started" : "Stopped"),
-                                  Toast.LENGTH_SHORT
-                              ).show();
+                              
+                              if (autoIncubate) {
+                                  startLoop();
+                              }
                           }
                       });
 
                       toggleButton = btn;
                       activity.addContentView(toggleButton, lp);
-                      Log.i(TAG, "Attached MGG toggle button to " + activity.getClass().getName());
                   } catch (Throwable t) {
-                      Log.e(TAG, "Failed to attach button", t);
+                      XposedBridge.log("MGG UI error: " + t.toString());
                   }
+              }
+
+              private void startLoop() {
+                  if (incCtrl == 0 || entity == 0) {
+                      Toast.makeText(gameActivity, "Waiting for game pointers... Open incubator first.", Toast.LENGTH_LONG).show();
+                  }
+                  
+                  handler.postDelayed(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (!autoIncubate) return;
+                          
+                          // This is where the native calls will go once the pointers are cached
+                          XposedBridge.log("MGG Loop: incCtrl=" + incCtrl + " entity=" + entity);
+                          
+                          handler.postDelayed(this, 5000);
+                      }
+                  }, 1000);
               }
           }
           EOF
