@@ -30,11 +30,6 @@ jobs:
           mkdir -p app/src/main/assets
           mkdir -p app/src/main/res/values
           mkdir -p app/src/main/cpp
-          mkdir -p app/src/main/cpp/shadowhook
-
-          git clone --depth 1 https://github.com/bytedance/android-inline-hook.git shadowhook_src
-          cp -r shadowhook_src/shadowhook/src/main/cpp/* app/src/main/cpp/shadowhook/
-          cp -r shadowhook_src/shadowhook/src/main/cpp/include/* app/src/main/cpp/
 
           cat <<'EOF' > settings.gradle
           include ':app'
@@ -118,11 +113,7 @@ jobs:
           cmake_minimum_required(VERSION 3.18)
           project("mgg")
 
-          include_directories(${CMAKE_SOURCE_DIR})
-
-          file(GLOB SHADOWHOOK_SOURCES "${CMAKE_SOURCE_DIR}/shadowhook/*.cpp")
-
-          add_library(mgg SHARED native-lib.cpp ${SHADOWHOOK_SOURCES})
+          add_library(mgg SHARED native-lib.cpp)
           target_link_libraries(mgg log dl)
           EOF
 
@@ -134,7 +125,8 @@ jobs:
           #include <unistd.h>
           #include <atomic>
           #include <cstdint>
-          #include <shadowhook.h>
+          #include <sys/mman.h>
+          #include <cstring>
 
           #define LOG_TAG "MGG_NATIVE"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -157,6 +149,56 @@ jobs:
 
           std::atomic<bool> isRunning{false};
           std::atomic<bool> hooksInitialized{false};
+
+          void* InlineHook(void* target, void* replacement) {
+          #if defined(__aarch64__)
+              if (!target || !replacement) return nullptr;
+
+              uint32_t* target_code = (uint32_t*)target;
+              uint32_t backup[4];
+              memcpy(backup, target, 16);
+
+              void* trampoline = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+              if (trampoline == MAP_FAILED) return nullptr;
+
+              uint32_t* tramp_code = (uint32_t*)trampoline;
+
+              tramp_code[0] = backup[0];
+              tramp_code[1] = backup[1];
+              tramp_code[2] = backup[2];
+              tramp_code[3] = backup[3];
+
+              tramp_code[4] = 0x58000051; // ldr x17, #8
+              tramp_code[5] = 0xD61F0220; // br x17
+              *(uintptr_t*)(tramp_code + 6) = (uintptr_t)target + 16;
+
+              __builtin___clear_cache((char*)trampoline, (char*)trampoline + 32);
+
+              size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
+              uintptr_t start = (uintptr_t)target & ~(pageSize - 1);
+              uintptr_t end = (((uintptr_t)target + 16) + pageSize - 1) & ~(pageSize - 1);
+              size_t len = end - start;
+
+              if (mprotect((void*)start, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                  LOGW("mprotect RWX failed");
+                  return nullptr;
+              }
+
+              target_code[0] = 0x58000051; // ldr x17, #8
+              target_code[1] = 0xD61F0220; // br x17
+              *(uintptr_t*)(target_code + 2) = (uintptr_t)replacement;
+
+              __builtin___clear_cache((char*)target, (char*)target + 16);
+              mprotect((void*)start, len, PROT_READ | PROT_EXEC);
+
+              return trampoline;
+          #else
+              (void)target;
+              (void)replacement;
+              LOGW("InlineHook skipped: non-ARM64 ABI");
+              return nullptr;
+          #endif
+          }
 
           void PlaceItemHook(void* ctrl, void* str, void* tags) {
               if (!invCtrl && ctrl) {
@@ -190,9 +232,6 @@ jobs:
           void initHooksInternal() {
               if (hooksInitialized.load()) return;
 
-              int initRes = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
-              LOGI("shadowhook_init result: %d", initRes);
-
               void* handle = dlopen("libmutants_android_game.so", RTLD_NOW);
               if (!handle) {
                   LOGW("Failed to dlopen game lib");
@@ -204,28 +243,20 @@ jobs:
               void* getSpecimenAddr = dlsym(handle, "_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli");
 
               if (placeItemAddr) {
-                  shadowhook_hook_sym_addr(placeItemAddr, (void*)PlaceItemHook, (void**)&placeItemOrig);
+                  placeItemOrig = (PlaceItem_t)InlineHook(placeItemAddr, (void*)PlaceItemHook);
                   LOGI("Hooked placeItem");
-              } else {
-                  LOGW("placeItem symbol not found");
               }
-
               if (accelerateAddr) {
-                  shadowhook_hook_sym_addr(accelerateAddr, (void*)AccelerateHook, (void**)&accelerateOrig);
+                  accelerateOrig = (Accelerate_t)InlineHook(accelerateAddr, (void*)AccelerateHook);
                   LOGI("Hooked accelerateIncubation");
-              } else {
-                  LOGW("accelerateIncubation symbol not found");
               }
-
               if (getSpecimenAddr) {
-                  shadowhook_hook_sym_addr(getSpecimenAddr, (void*)GetSpecimenHook, (void**)&getSpecimenOrig);
+                  getSpecimenOrig = (GetSpecimen_t)InlineHook(getSpecimenAddr, (void*)GetSpecimenHook);
                   LOGI("Hooked getSpecimenInCapsule");
-              } else {
-                  LOGW("getSpecimenInCapsule symbol not found");
               }
 
               hooksInitialized.store(true);
-              LOGI("ShadowHook initialized!");
+              LOGI("Manual hooks initialized!");
           }
 
           void AutoLoop() {
