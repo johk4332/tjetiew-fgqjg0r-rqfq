@@ -58,6 +58,7 @@ jobs:
           apply plugin: 'com.android.application'
 
           android {
+              namespace 'com.mgg.incubator'
               compileSdk 33
               defaultConfig {
                   applicationId 'com.mgg.incubator'
