@@ -1,7 +1,5 @@
 name: Build APK
-
 on: [push, workflow_dispatch]
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -29,7 +27,19 @@ jobs:
           mkdir -p app/src/main/java/com/mgg/incubator
           mkdir -p app/src/main/assets
           mkdir -p app/src/main/res/values
-          mkdir -p app/src/main/cpp
+          mkdir -p app/src/main/cpp/shadowhook/include
+          mkdir -p app/src/main/cpp/shadowhook/libs
+
+          wget -q https://github.com/bytedance/android-inline-hook/releases/download/v1.0.9/shadowhook-1.0.9.aar
+          unzip -q shadowhook-1.0.9.aar -d shadowhook_extracted
+
+          cp -r shadowhook_extracted/prefab/modules/shadowhook/include/* app/src/main/cpp/shadowhook/include/
+          for abi_dir in shadowhook_extracted/prefab/modules/shadowhook/libs/android.*; do
+            [ -d "$abi_dir" ] || continue
+            abi_name="${abi_dir##*android.}"
+            mkdir -p "app/src/main/cpp/shadowhook/libs/${abi_name}"
+            cp -r "$abi_dir/." "app/src/main/cpp/shadowhook/libs/${abi_name}/"
+          done
 
           cat <<'EOF' > settings.gradle
           include ':app'
@@ -110,28 +120,166 @@ jobs:
           cmake_minimum_required(VERSION 3.18)
           project("mgg")
           add_library(mgg SHARED native-lib.cpp)
-          target_link_libraries(mgg log dl)
+
+          include_directories(shadowhook/include)
+
+          set(SHADOWHOOK_SO ${CMAKE_SOURCE_DIR}/shadowhook/libs/${ANDROID_ABI}/lib/libshadowhook.so)
+          if(NOT EXISTS ${SHADOWHOOK_SO})
+              set(SHADOWHOOK_SO ${CMAKE_SOURCE_DIR}/shadowhook/libs/${ANDROID_ABI}/libshadowhook.so)
+          endif()
+
+          if(EXISTS ${SHADOWHOOK_SO})
+              add_library(shadowhook SHARED IMPORTED)
+              set_target_properties(shadowhook PROPERTIES IMPORTED_LOCATION ${SHADOWHOOK_SO})
+              target_link_libraries(mgg log dl shadowhook)
+          else()
+              set(SHADOWHOOK_A ${CMAKE_SOURCE_DIR}/shadowhook/libs/${ANDROID_ABI}/lib/libshadowhook.a)
+              if(NOT EXISTS ${SHADOWHOOK_A})
+                  set(SHADOWHOOK_A ${CMAKE_SOURCE_DIR}/shadowhook/libs/${ANDROID_ABI}/libshadowhook.a)
+              endif()
+              add_library(shadowhook STATIC IMPORTED)
+              set_target_properties(shadowhook PROPERTIES IMPORTED_LOCATION ${SHADOWHOOK_A})
+              target_link_libraries(mgg log dl shadowhook)
+          endif()
           EOF
 
           cat <<'EOF' > app/src/main/cpp/native-lib.cpp
           #include <jni.h>
           #include <android/log.h>
+          #include <dlfcn.h>
           #include <thread>
           #include <unistd.h>
           #include <atomic>
+          #include <cstdint>
+          #include <shadowhook.h>
 
           #define LOG_TAG "MGG_NATIVE"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+          #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
+          typedef void (*PlaceItem_t)(void*, void*, void*);
+          typedef bool (*Accelerate_t)(void*, int);
+          typedef void* (*GetSpecimen_t)(void*, void*, int);
+
+          PlaceItem_t placeItemOrig = nullptr;
+          Accelerate_t accelerateOrig = nullptr;
+          GetSpecimen_t getSpecimenOrig = nullptr;
+
+          void* invCtrl = nullptr;
+          void* strObj = nullptr;
+          void* tagsList = nullptr;
           void* incCtrl = nullptr;
           void* entity = nullptr;
           void* gameModel = nullptr;
 
           std::atomic<bool> isRunning{false};
+          std::atomic<bool> hooksInitialized{false};
+
+          void PlaceItemHook(void* ctrl, void* str, void* tags) {
+              if (!invCtrl && ctrl) {
+                  invCtrl = ctrl;
+                  strObj = str;
+                  tagsList = tags;
+                  LOGI("Captured Inventory Controller!");
+              }
+              if (placeItemOrig) {
+                  placeItemOrig(ctrl, str, tags);
+              }
+          }
+
+          bool AccelerateHook(void* ctrl, int id) {
+              if (!incCtrl && ctrl) {
+                  incCtrl = ctrl;
+                  LOGI("Captured Incubator Controller!");
+              }
+              if (accelerateOrig) {
+                  return accelerateOrig(ctrl, id);
+              }
+              return false;
+          }
+
+          void* GetSpecimenHook(void* ent, void* game, int slot) {
+              if (!entity && ent && game && slot >= 0 && slot <= 2) {
+                  entity = ent;
+                  gameModel = game;
+                  LOGI("Captured Entity and Game Model!");
+              }
+              if (getSpecimenOrig) {
+                  return getSpecimenOrig(ent, game, slot);
+              }
+              return nullptr;
+          }
+
+          void initHooksInternal() {
+              if (hooksInitialized.load()) return;
+
+              int initRes = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
+              LOGI("shadowhook_init result: %d", initRes);
+
+              void* handle = dlopen("libmutants_android_game.so", RTLD_NOW);
+              if (!handle) {
+                  LOGW("Failed to dlopen game lib");
+                  return;
+              }
+
+              void* placeItemAddr = dlsym(handle, "_ZN19InventoryController9placeItemERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERKN4TBMM8TagsListE");
+              void* accelerateAddr = dlsym(handle, "_ZN19IncubatorController20accelerateIncubationEi");
+              void* getSpecimenAddr = dlsym(handle, "_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli");
+
+              if (placeItemAddr) {
+                  shadowhook_hook_sym_addr(placeItemAddr, (void*)PlaceItemHook, (void**)&placeItemOrig);
+                  LOGI("Hooked placeItem");
+              } else {
+                  LOGW("placeItem symbol not found");
+              }
+
+              if (accelerateAddr) {
+                  shadowhook_hook_sym_addr(accelerateAddr, (void*)AccelerateHook, (void**)&accelerateOrig);
+                  LOGI("Hooked accelerateIncubation");
+              } else {
+                  LOGW("accelerateIncubation symbol not found");
+              }
+
+              if (getSpecimenAddr) {
+                  shadowhook_hook_sym_addr(getSpecimenAddr, (void*)GetSpecimenHook, (void**)&getSpecimenOrig);
+                  LOGI("Hooked getSpecimenInCapsule");
+              } else {
+                  LOGW("getSpecimenInCapsule symbol not found");
+              }
+
+              hooksInitialized.store(true);
+              LOGI("ShadowHook initialized!");
+          }
 
           void AutoLoop() {
               while (isRunning.load()) {
-                  LOGI("AutoLoop tick: incCtrl=%p entity=%p gameModel=%p", incCtrl, entity, gameModel);
+                  if (!hooksInitialized.load()) {
+                      initHooksInternal();
+                  }
+
+                  if (invCtrl && incCtrl && entity && gameModel) {
+                      LOGI("Running auto-incubate cycle...");
+
+                      if (placeItemOrig) {
+                          placeItemOrig(invCtrl, strObj, tagsList);
+                          placeItemOrig(invCtrl, strObj, tagsList);
+                          placeItemOrig(invCtrl, strObj, tagsList);
+                      }
+                      sleep(2);
+
+                      if (getSpecimenOrig && accelerateOrig) {
+                          for (int slot = 0; slot <= 2; slot++) {
+                              void* specimen = getSpecimenOrig(entity, gameModel, slot);
+                              if (specimen) {
+                                  int realId = *(int*)((uintptr_t)specimen + 0xB8);
+                                  if (realId > 0) {
+                                      LOGI("Accelerating ID: %d", realId);
+                                      accelerateOrig(incCtrl, realId);
+                                  }
+                              }
+                          }
+                      }
+                  }
                   sleep(5);
               }
           }
@@ -148,6 +296,11 @@ jobs:
           Java_com_mgg_incubator_MainHook_stopNativeLoop(JNIEnv* /* env */, jobject /* this */) {
               LOGI("Native Loop stopped!");
               isRunning.store(false);
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_mgg_incubator_MainHook_initNativeHooks(JNIEnv* /* env */, jobject /* this */) {
+              initHooksInternal();
           }
           EOF
 
@@ -186,6 +339,7 @@ jobs:
 
               private native void startNativeLoop();
               private native void stopNativeLoop();
+              private native void initNativeHooks();
 
               @Override
               public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
@@ -198,6 +352,13 @@ jobs:
                       @Override
                       protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                           final Activity act = (Activity) param.thisObject;
+                          if (nativeLoaded) {
+                              try {
+                                  initNativeHooks();
+                              } catch (Throwable t) {
+                                  XposedBridge.log("MGG initNativeHooks error: " + t.toString());
+                              }
+                          }
                           if (gameActivity == act) return;
                           gameActivity = act;
 
@@ -227,45 +388,29 @@ jobs:
 
               private boolean loadNativeLibrary(LoadPackageParam lpparam) {
                   Application app = AndroidAppHelper.currentApplication();
-
-                  try {
-                      System.loadLibrary("mgg");
-                      XposedBridge.log("MGG Native: Loaded via System.loadLibrary");
-                      return true;
-                  } catch (Throwable t) {
-                      XposedBridge.log("MGG Native System.loadLibrary failed: " + t.toString());
-                  }
-
                   try {
                       if (app != null) {
-                          ApplicationInfo modInfo = app.getPackageManager()
-                              .getApplicationInfo("com.mgg.incubator", 0);
-
+                          ApplicationInfo modInfo = app.getPackageManager().getApplicationInfo("com.mgg.incubator", 0);
                           if (modInfo.nativeLibraryDir != null) {
                               File soFile = new File(modInfo.nativeLibraryDir, "libmgg.so");
                               if (soFile.exists()) {
                                   System.load(soFile.getAbsolutePath());
-                                  XposedBridge.log("MGG Native: Loaded from " + soFile.getAbsolutePath());
+                                  XposedBridge.log("MGG Native: Loaded from nativeLibraryDir");
                                   return true;
                               }
                           }
-
-                          if (extractAndLoadFromApk(app, modInfo.sourceDir)) {
-                              return true;
-                          }
+                          if (extractAndLoadFromApk(app, modInfo.sourceDir)) return true;
                       }
                   } catch (Throwable t) {
-                      XposedBridge.log("MGG Native modInfo lookup error: " + t.toString());
+                      XposedBridge.log("MGG Native modInfo error: " + t.toString());
                   }
 
                   try {
                       if (app != null && lpparam.appInfo != null && lpparam.appInfo.sourceDir != null) {
-                          if (extractAndLoadFromApk(app, lpparam.appInfo.sourceDir)) {
-                              return true;
-                          }
+                          if (extractAndLoadFromApk(app, lpparam.appInfo.sourceDir)) return true;
                       }
                   } catch (Throwable t) {
-                      XposedBridge.log("MGG Native target APK fallback error: " + t.toString());
+                      XposedBridge.log("MGG Native target APK error: " + t.toString());
                   }
 
                   return false;
@@ -277,32 +422,27 @@ jobs:
                   if (!outDir.exists() && !outDir.mkdirs()) return false;
 
                   String[] abis = Build.SUPPORTED_ABIS;
-                  if (abis == null || abis.length == 0) {
-                      abis = new String[]{"arm64-v8a", "armeabi-v7a", "x86_64", "x86"};
-                  }
+                  if (abis == null || abis.length == 0) abis = new String[]{"arm64-v8a", "armeabi-v7a", "x86_64", "x86"};
 
                   try (ZipFile zipFile = new ZipFile(apkPath)) {
                       for (String abi : abis) {
                           ZipEntry entry = zipFile.getEntry("lib/" + abi + "/libmgg.so");
                           if (entry != null) {
                               File extractedSo = new File(outDir, "libmgg_" + abi + ".so");
-                              try (InputStream in = zipFile.getInputStream(entry);
-                                   FileOutputStream out = new FileOutputStream(extractedSo)) {
+                              try (InputStream in = zipFile.getInputStream(entry); FileOutputStream out = new FileOutputStream(extractedSo)) {
                                   byte[] buf = new byte[8192];
                                   int len;
-                                  while ((len = in.read(buf)) > 0) {
-                                      out.write(buf, 0, len);
-                                  }
+                                  while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
                               }
                               extractedSo.setReadable(true, false);
                               extractedSo.setExecutable(true, false);
                               System.load(extractedSo.getAbsolutePath());
-                              XposedBridge.log("MGG Native: Extracted (" + abi + ") and loaded from " + extractedSo.getAbsolutePath());
+                              XposedBridge.log("MGG Native: Extracted (" + abi + ") and loaded");
                               return true;
                           }
                       }
                   } catch (Throwable t) {
-                      XposedBridge.log("MGG Native extract/load error (" + apkPath + "): " + t.toString());
+                      XposedBridge.log("MGG Native extract error: " + t.toString());
                   }
                   return false;
               }
@@ -317,10 +457,7 @@ jobs:
                       btn.setBackgroundColor(Color.RED);
                       btn.setAllCaps(false);
 
-                      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT
-                      );
+                      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                       lp.gravity = Gravity.TOP | Gravity.START;
                       lp.leftMargin = 40;
                       lp.topMargin = 120;
@@ -329,18 +466,15 @@ jobs:
                           @Override
                           public void onClick(View v) {
                               if (!nativeLoaded) {
-                                  Toast.makeText(activity, "Native lib not loaded; check logcat", Toast.LENGTH_SHORT).show();
+                                  Toast.makeText(activity, "Native lib not loaded", Toast.LENGTH_SHORT).show();
                                   return;
                               }
                               autoIncubate = !autoIncubate;
                               toggleButton.setText(autoIncubate ? "MGG: ON" : "MGG: OFF");
                               toggleButton.setBackgroundColor(autoIncubate ? Color.GREEN : Color.RED);
 
-                              if (autoIncubate) {
-                                  startNativeLoop();
-                              } else {
-                                  stopNativeLoop();
-                              }
+                              if (autoIncubate) startNativeLoop();
+                              else stopNativeLoop();
                           }
                       });
 
