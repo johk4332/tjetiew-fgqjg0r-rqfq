@@ -37,6 +37,24 @@ jobs:
           echo "=== DobbyHook signature ==="
           grep -n "DobbyHook" dobby_src/include/dobby.h || true
 
+          python3 - <<'PY'
+          from pathlib import Path
+
+          asm_path = Path("dobby_src/source/TrampolineBridge/ClosureTrampolineBridge/arm64/closure_bridge_arm64.asm")
+          if asm_path.exists():
+              text = asm_path.read_text(encoding="utf-8")
+              text = text.replace(
+                  "adrp x17, common_closure_bridge_handler@PAGE",
+                  "#if defined(__APPLE__)\n  adrp x17, common_closure_bridge_handler@PAGE\n#else\n  adrp x17, common_closure_bridge_handler\n#endif"
+              )
+              text = text.replace(
+                  "add x17, x17, common_closure_bridge_handler@PAGEOFF",
+                  "#if defined(__APPLE__)\n  add x17, x17, common_closure_bridge_handler@PAGEOFF\n#else\n  add x17, x17, :lo12:common_closure_bridge_handler\n#endif"
+              )
+              asm_path.write_text(text, encoding="utf-8")
+              print("Patched closure_bridge_arm64.asm for ELF")
+          PY
+
           cat <<'EOF' > settings.gradle
           include ':app'
           EOF
