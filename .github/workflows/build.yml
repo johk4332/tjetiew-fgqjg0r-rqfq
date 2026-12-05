@@ -14,10 +14,10 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platforms;android-33 build-tools;33.0.0'
+          packages: 'platforms;android-33 build-tools;33.0.0 ndk;25.1.8937393'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -29,6 +29,7 @@ jobs:
           mkdir -p app/src/main/java/com/mgg/incubator
           mkdir -p app/src/main/assets
           mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/cpp
 
           cat <<'EOF' > settings.gradle
           include ':app'
@@ -44,13 +45,11 @@ jobs:
                   classpath 'com.android.tools.build:gradle:7.2.1'
               }
           }
-
           allprojects {
               repositories {
                   google()
                   mavenCentral()
                   maven { url 'https://api.xposed.info/' }
-                  maven { url 'https://jitpack.io' }
               }
           }
           EOF
@@ -65,6 +64,19 @@ jobs:
                   applicationId 'com.mgg.incubator'
                   minSdk 24
                   targetSdk 33
+
+                  externalNativeBuild {
+                      cmake {
+                          cppFlags "-std=c++17 -fno-exceptions"
+                          abiFilters 'arm64-v8a', 'x86_64'
+                      }
+                  }
+              }
+              externalNativeBuild {
+                  cmake {
+                      path "src/main/cpp/CMakeLists.txt"
+                      version "3.22.1"
+                  }
               }
           }
 
@@ -88,11 +100,66 @@ jobs:
           com.mgg.incubator.MainHook
           EOF
 
+          cat <<'EOF' > app/src/main/res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">MGG Menu</string>
+          </resources>
+          EOF
+
+          cat <<'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project("mgg")
+          add_library(mgg SHARED native-lib.cpp)
+          target_link_libraries(mgg log dl)
+          EOF
+
+          cat <<'EOF' > app/src/main/cpp/native-lib.cpp
+          #include <jni.h>
+          #include <android/log.h>
+          #include <thread>
+          #include <unistd.h>
+          #include <atomic>
+
+          #define LOG_TAG "MGG_NATIVE"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+
+          void* incCtrl = nullptr;
+          void* entity = nullptr;
+          void* gameModel = nullptr;
+
+          std::atomic<bool> isRunning{false};
+
+          void AutoLoop() {
+              while (isRunning.load()) {
+                  LOGI("AutoLoop tick: incCtrl=%p entity=%p gameModel=%p", incCtrl, entity, gameModel);
+                  sleep(5);
+              }
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_mgg_incubator_MainHook_startNativeLoop(JNIEnv* /* env */, jobject /* this */) {
+              LOGI("Native Loop started!");
+              if (!isRunning.exchange(true)) {
+                  std::thread(AutoLoop).detach();
+              }
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_mgg_incubator_MainHook_stopNativeLoop(JNIEnv* /* env */, jobject /* this */) {
+              LOGI("Native Loop stopped!");
+              isRunning.store(false);
+          }
+          EOF
+
           cat <<'EOF' > app/src/main/java/com/mgg/incubator/MainHook.java
           package com.mgg.incubator;
 
           import android.app.Activity;
+          import android.app.AndroidAppHelper;
+          import android.content.pm.ApplicationInfo;
           import android.graphics.Color;
+          import android.os.Build;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
@@ -108,25 +175,29 @@ jobs:
           import de.robv.android.xposed.XposedBridge;
           import de.robv.android.xposed.XposedHelpers;
           import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipFile;
 
           public class MainHook implements IXposedHookLoadPackage {
               private static final String TAG = "MGG_INCUBATOR";
               private boolean autoIncubate = false;
+              private boolean nativeLoaded = false;
               private Button toggleButton;
               private Activity gameActivity;
-              private Handler handler = new Handler(Looper.getMainLooper());
+              private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-              private long incCtrl = 0;
-              private long entity = 0;
-              private long gameModel = 0;
+              private native void startNativeLoop();
+              private native void stopNativeLoop();
 
               @Override
               public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
                   if (!"com.kobojo.mutants".equals(lpparam.packageName)) return;
-                  if (!"com.kobojo.mutants".equals(lpparam.processName)) return;
 
-                  Log.i(TAG, "MGG Incubator: Loading...");
-                  XposedBridge.log("MGG Incubator: Loading...");
+                  XposedBridge.log("MGG Incubator: Loaded");
+                  nativeLoaded = loadNativeLibrary();
 
                   XC_MethodHook attachHook = new XC_MethodHook() {
                       @Override
@@ -151,14 +222,58 @@ jobs:
                       );
                       if (mutantsGameCls != null) {
                           XposedHelpers.findAndHookMethod(mutantsGameCls, "onCreate", Bundle.class, attachHook);
-                          XposedHelpers.findAndHookMethod(mutantsGameCls, "onResume", attachHook);
                       } else {
                           XposedHelpers.findAndHookMethod(Activity.class, "onResume", attachHook);
                       }
                   } catch (Throwable t) {
-                      Log.e(TAG, "MGG Incubator error", t);
-                      XposedBridge.log("MGG Incubator error: " + t.toString());
+                      Log.e(TAG, "Hook setup error", t);
+                      XposedBridge.log("MGG error: " + t.toString());
                   }
+              }
+
+              private boolean loadNativeLibrary() {
+                  try {
+                      ApplicationInfo modInfo = AndroidAppHelper.currentApplication()
+                          .getPackageManager()
+                          .getApplicationInfo("com.mgg.incubator", 0);
+
+                      if (modInfo.nativeLibraryDir != null) {
+                          File soFile = new File(modInfo.nativeLibraryDir, "libmgg.so");
+                          if (soFile.exists()) {
+                              System.load(soFile.getAbsolutePath());
+                              XposedBridge.log("MGG Native: Loaded from nativeLibraryDir");
+                              return true;
+                          }
+                      }
+
+                      String abi = (Build.SUPPORTED_64_BIT_ABIS != null && Build.SUPPORTED_64_BIT_ABIS.length > 0)
+                          ? Build.SUPPORTED_64_BIT_ABIS[0]
+                          : Build.SUPPORTED_ABIS[0];
+                      File outDir = new File(AndroidAppHelper.currentApplication().getCacheDir(), "mgg_lib");
+                      if (!outDir.exists()) outDir.mkdirs();
+                      File extractedSo = new File(outDir, "libmgg.so");
+
+                      try (ZipFile zipFile = new ZipFile(modInfo.sourceDir)) {
+                          ZipEntry entry = zipFile.getEntry("lib/" + abi + "/libmgg.so");
+                          if (entry != null) {
+                              try (InputStream in = zipFile.getInputStream(entry);
+                                   FileOutputStream out = new FileOutputStream(extractedSo)) {
+                                  byte[] buf = new byte[8192];
+                                  int len;
+                                  while ((len = in.read(buf)) > 0) {
+                                      out.write(buf, 0, len);
+                                  }
+                              }
+                              System.load(extractedSo.getAbsolutePath());
+                              XposedBridge.log("MGG Native: Extracted and loaded for ABI " + abi);
+                              return true;
+                          }
+                      }
+                  } catch (Throwable t) {
+                      Log.e(TAG, "Failed to load libmgg.so", t);
+                      XposedBridge.log("MGG Native load error: " + t.toString());
+                  }
+                  return false;
               }
 
               private void attachButton(final Activity activity) {
@@ -182,12 +297,18 @@ jobs:
                       btn.setOnClickListener(new View.OnClickListener() {
                           @Override
                           public void onClick(View v) {
+                              if (!nativeLoaded) {
+                                  Toast.makeText(activity, "Native lib not loaded; check logcat", Toast.LENGTH_SHORT).show();
+                                  return;
+                              }
                               autoIncubate = !autoIncubate;
                               toggleButton.setText(autoIncubate ? "MGG: ON" : "MGG: OFF");
                               toggleButton.setBackgroundColor(autoIncubate ? Color.GREEN : Color.RED);
 
                               if (autoIncubate) {
-                                  startLoop();
+                                  startNativeLoop();
+                              } else {
+                                  stopNativeLoop();
                               }
                           }
                       });
@@ -195,35 +316,11 @@ jobs:
                       toggleButton = btn;
                       activity.addContentView(toggleButton, lp);
                   } catch (Throwable t) {
-                      Log.e(TAG, "MGG UI error", t);
+                      Log.e(TAG, "UI attach error", t);
                       XposedBridge.log("MGG UI error: " + t.toString());
                   }
               }
-
-              private void startLoop() {
-                  if (incCtrl == 0 || entity == 0) {
-                      Toast.makeText(gameActivity, "Waiting for game pointers... Open incubator first.", Toast.LENGTH_LONG).show();
-                  }
-
-                  handler.postDelayed(new Runnable() {
-                      @Override
-                      public void run() {
-                          if (!autoIncubate) return;
-
-                          XposedBridge.log("MGG Loop: incCtrl=" + incCtrl + " entity=" + entity + " gameModel=" + gameModel);
-
-                          handler.postDelayed(this, 5000);
-                      }
-                  }, 1000);
-              }
           }
-          EOF
-
-          cat <<'EOF' > app/src/main/res/values/strings.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="app_name">MGG Menu</string>
-          </resources>
           EOF
 
           gradle wrapper --gradle-version 7.5
