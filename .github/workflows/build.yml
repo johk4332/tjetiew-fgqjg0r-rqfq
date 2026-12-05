@@ -57,8 +57,10 @@ jobs:
             }
         }' > app/src/main/java/com/mgg/incubator/MainHook.java
 
-    - name: Build with Gradle
-      run: gradle wrapper && ./gradlew assembleDebug
+     - name: Build with Gradle
+      run: |
+        gradle wrapper --gradle-version 8.1.1
+        ./gradlew assembleDebug
       
     - name: Upload APK
       uses: actions/upload-artifact@v4
