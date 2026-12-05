@@ -1,7 +1,5 @@
 name: Build APK
-
 on: [push, workflow_dispatch]
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -30,6 +28,12 @@ jobs:
           mkdir -p app/src/main/assets
           mkdir -p app/src/main/res/values
           mkdir -p app/src/main/cpp
+
+          git clone https://github.com/jmpews/Dobby.git dobby_src
+          echo "=== Dobby commit ==="
+          git -C dobby_src rev-parse HEAD
+          echo "=== DobbyHook signature ==="
+          grep -n "DobbyHook" dobby_src/include/dobby.h || true
 
           cat <<'EOF' > settings.gradle
           include ':app'
@@ -68,9 +72,8 @@ jobs:
 
                   externalNativeBuild {
                       cmake {
-                          version "3.22.1"
                           cppFlags "-std=c++17 -fno-exceptions"
-                          abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64'
+                          abiFilters 'arm64-v8a', 'x86_64'
                       }
                   }
               }
@@ -113,8 +116,14 @@ jobs:
           cmake_minimum_required(VERSION 3.18)
           project("mgg")
 
+          set(DOBBY_DIR "${CMAKE_SOURCE_DIR}/../../../../dobby_src")
+
+          set(DOBBY_GENERATE_SHARED OFF CACHE BOOL "" FORCE)
+          add_subdirectory("${DOBBY_DIR}" dobby_build)
+
           add_library(mgg SHARED native-lib.cpp)
-          target_link_libraries(mgg log dl)
+          target_include_directories(mgg PRIVATE ${DOBBY_DIR}/include)
+          target_link_libraries(mgg log dl dobby)
           EOF
 
           cat <<'EOF' > app/src/main/cpp/native-lib.cpp
@@ -125,196 +134,92 @@ jobs:
           #include <unistd.h>
           #include <atomic>
           #include <cstdint>
-          #include <sys/mman.h>
           #include <cstring>
           #include <cstdio>
+          #include <mutex>
+          #include "dobby.h"
 
           #define LOG_TAG "MGG_NATIVE"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
           #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
-          typedef void (*PlaceItem_t)(void*, void*, void*);
           typedef bool (*Accelerate_t)(void*, int);
           typedef void* (*GetSpecimen_t)(void*, void*, int);
 
-          PlaceItem_t placeItemOrig = nullptr;
           Accelerate_t accelerateOrig = nullptr;
           GetSpecimen_t getSpecimenOrig = nullptr;
 
-          void* invCtrl = nullptr;
-          void* strObj = nullptr;
-          void* tagsList = nullptr;
           void* incCtrl = nullptr;
           void* entity = nullptr;
           void* gameModel = nullptr;
 
           std::atomic<bool> isRunning{false};
           std::atomic<bool> hooksInitialized{false};
-
-          void* InlineHook(void* target, void* replacement) {
-          #if defined(__aarch64__)
-              if (!target || !replacement) return nullptr;
-
-              uint32_t* target_code = (uint32_t*)target;
-              uint32_t backup[4];
-              memcpy(backup, target, 16);
-
-              void* trampoline = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-              if (trampoline == MAP_FAILED) return nullptr;
-
-              uint32_t* tramp_code = (uint32_t*)trampoline;
-              tramp_code[0] = backup[0];
-              tramp_code[1] = backup[1];
-              tramp_code[2] = backup[2];
-              tramp_code[3] = backup[3];
-
-              tramp_code[4] = 0x58000051;
-              tramp_code[5] = 0xD61F0220;
-              *(uintptr_t*)(tramp_code + 6) = (uintptr_t)target + 16;
-
-              __builtin___clear_cache((char*)trampoline, (char*)trampoline + 32);
-
-              size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
-              uintptr_t start = (uintptr_t)target & ~(pageSize - 1);
-              uintptr_t end = (((uintptr_t)target + 16) + pageSize - 1) & ~(pageSize - 1);
-              size_t len = end - start;
-
-              if (mprotect((void*)start, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-                  LOGW("mprotect RWX failed");
-                  return nullptr;
-              }
-
-              target_code[0] = 0x58000051;
-              target_code[1] = 0xD61F0220;
-              *(uintptr_t*)(target_code + 2) = (uintptr_t)replacement;
-
-              __builtin___clear_cache((char*)target, (char*)target + 16);
-              mprotect((void*)start, len, PROT_READ | PROT_EXEC);
-
-              return trampoline;
-          #else
-              (void)target;
-              (void)replacement;
-              LOGW("InlineHook skipped: non-ARM64 ABI");
-              return nullptr;
-          #endif
-          }
-
-          void PlaceItemHook(void* ctrl, void* str, void* tags) {
-              if (!invCtrl && ctrl) {
-                  invCtrl = ctrl;
-                  strObj = str;
-                  tagsList = tags;
-                  LOGI("Captured Inventory Controller!");
-              }
-              if (placeItemOrig) placeItemOrig(ctrl, str, tags);
-          }
+          static std::mutex initMutex;
 
           bool AccelerateHook(void* ctrl, int id) {
-              if (!incCtrl && ctrl) {
-                  incCtrl = ctrl;
-                  LOGI("Captured Incubator Controller!");
-              }
+              if (ctrl) incCtrl = ctrl;
               if (accelerateOrig) return accelerateOrig(ctrl, id);
               return false;
           }
 
           void* GetSpecimenHook(void* ent, void* game, int slot) {
-              if (!entity && ent && game && slot >= 0 && slot <= 2) {
+              if (ent && game) {
                   entity = ent;
                   gameModel = game;
-                  LOGI("Captured Entity and Game Model!");
               }
               if (getSpecimenOrig) return getSpecimenOrig(ent, game, slot);
               return nullptr;
           }
 
-          void* findGameLibrary() {
-              void* handle = dlopen("libmutants_android_game.so", RTLD_NOW);
-              if (handle) {
-                  LOGI("dlopen succeeded with default name");
-                  return handle;
-              }
-
-              FILE* maps = fopen("/proc/self/maps", "r");
-              if (!maps) {
-                  LOGW("Cannot open /proc/self/maps");
-                  return nullptr;
-              }
-
-              char line[512];
-              char foundPath[512] = {0};
-              while (fgets(line, sizeof(line), maps)) {
-                  if (strstr(line, "mutants_android_game") || strstr(line, "libmutants")) {
-                      char* slash = strchr(line, '/');
-                      if (slash) {
-                          char* newline = strchr(slash, '\n');
-                          if (newline) *newline = '\0';
-                          strncpy(foundPath, slash, sizeof(foundPath) - 1);
-                          break;
-                      }
-                  }
-              }
-              fclose(maps);
-
-              if (foundPath[0] == '\0') {
-                  LOGW("Could not find game lib path in /proc/self/maps");
-                  return nullptr;
-              }
-
-              LOGI("Found game lib path: %s", foundPath);
-              handle = dlopen(foundPath, RTLD_NOW);
-              if (handle) {
-                  LOGI("dlopen succeeded with path");
-                  return handle;
-              }
-              LOGW("dlopen with path failed: %s", dlerror());
-              return nullptr;
-          }
-
           void initHooksInternal() {
+              std::lock_guard<std::mutex> lock(initMutex);
               if (hooksInitialized.load()) return;
 
-              void* handle = findGameLibrary();
+              void* handle = dlopen("libmutants_android_game.so", RTLD_NOW | RTLD_NOLOAD);
               if (!handle) {
-                  LOGW("Failed to dlopen game lib");
+                  LOGW("Game lib not mapped yet, will retry");
                   return;
               }
+              LOGI("Got existing handle for game lib");
 
-              void* placeItemAddr = dlsym(handle, "_ZN19InventoryController9placeItemERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERKN4TBMM8TagsListE");
               void* accelerateAddr = dlsym(handle, "_ZN19IncubatorController20accelerateIncubationEi");
               void* getSpecimenAddr = dlsym(handle, "_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli");
 
-              if (placeItemAddr) {
-                  placeItemOrig = (PlaceItem_t)InlineHook(placeItemAddr, (void*)PlaceItemHook);
-                  LOGI("Hooked placeItem");
-              }
-              if (accelerateAddr) {
-                  accelerateOrig = (Accelerate_t)InlineHook(accelerateAddr, (void*)AccelerateHook);
-                  LOGI("Hooked accelerateIncubation");
-              }
-              if (getSpecimenAddr) {
-                  getSpecimenOrig = (GetSpecimen_t)InlineHook(getSpecimenAddr, (void*)GetSpecimenHook);
-                  LOGI("Hooked getSpecimenInCapsule");
+              if (accelerateAddr && !accelerateOrig) {
+                  if (DobbyHook(accelerateAddr, (void*)AccelerateHook, (void**)&accelerateOrig) == 0) {
+                      LOGI("DobbyHook accelerateIncubation OK");
+                  } else {
+                      LOGW("DobbyHook accelerateIncubation FAILED");
+                  }
+              } else if (!accelerateAddr) {
+                  LOGW("accelerateIncubation symbol not found");
               }
 
-              hooksInitialized.store(true);
-              LOGI("Manual hooks initialized!");
+              if (getSpecimenAddr && !getSpecimenOrig) {
+                  if (DobbyHook(getSpecimenAddr, (void*)GetSpecimenHook, (void**)&getSpecimenOrig) == 0) {
+                      LOGI("DobbyHook getSpecimenInCapsule OK");
+                  } else {
+                      LOGW("DobbyHook getSpecimenInCapsule FAILED");
+                  }
+              } else if (!getSpecimenAddr) {
+                  LOGW("getSpecimenInCapsule symbol not found");
+              }
+
+              if (accelerateOrig && getSpecimenOrig) {
+                  hooksInitialized.store(true);
+                  LOGI("Both hooks ready");
+              } else {
+                  LOGW("Not all hooks succeeded, will retry");
+              }
           }
 
           void AutoLoop() {
               while (isRunning.load()) {
                   if (!hooksInitialized.load()) initHooksInternal();
 
-                  if (invCtrl && incCtrl && entity && gameModel) {
-                      LOGI("Running auto-incubate cycle...");
-
-                      if (placeItemOrig) {
-                          placeItemOrig(invCtrl, strObj, tagsList);
-                          placeItemOrig(invCtrl, strObj, tagsList);
-                          placeItemOrig(invCtrl, strObj, tagsList);
-                      }
-                      sleep(2);
+                  if (incCtrl && entity && gameModel) {
+                      LOGI("Running accelerate cycle...");
 
                       if (getSpecimenOrig && accelerateOrig) {
                           for (int slot = 0; slot <= 2; slot++) {
