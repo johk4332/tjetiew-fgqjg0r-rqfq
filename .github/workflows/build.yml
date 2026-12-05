@@ -1,5 +1,7 @@
 name: Build APK
+
 on: [push, workflow_dispatch]
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,7 +17,7 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platforms;android-33 build-tools;33.0.0 ndk;25.1.8937393'
+          packages: 'platforms;android-33 build-tools;33.0.0 ndk;25.1.8937393 cmake;3.22.1'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -29,9 +31,7 @@ jobs:
           mkdir -p app/src/main/res/values
           mkdir -p app/src/main/cpp
 
-          if [ ! -d shadowhook_src ]; then
-            git clone --depth 1 https://github.com/bytedance/android-inline-hook.git shadowhook_src
-          fi
+          git clone --depth 1 https://github.com/bytedance/android-inline-hook.git shadowhook_src
 
           cat <<'EOF' > settings.gradle
           include ':app'
@@ -44,7 +44,7 @@ jobs:
                   mavenCentral()
               }
               dependencies {
-                  classpath 'com.android.tools.build:gradle:7.2.1'
+                  classpath 'com.android.tools.build:gradle:7.4.2'
               }
           }
           allprojects {
@@ -62,6 +62,7 @@ jobs:
           android {
               namespace 'com.mgg.incubator'
               compileSdk 33
+              ndkVersion '25.1.8937393'
               defaultConfig {
                   applicationId 'com.mgg.incubator'
                   minSdk 24
@@ -69,7 +70,8 @@ jobs:
 
                   externalNativeBuild {
                       cmake {
-                          cppFlags "-std=c++17"
+                          version "3.22.1"
+                          cppFlags "-std=c++17 -fno-exceptions"
                           abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
                       }
                   }
@@ -77,6 +79,7 @@ jobs:
               externalNativeBuild {
                   cmake {
                       path "src/main/cpp/CMakeLists.txt"
+                      version "3.22.1"
                   }
               }
           }
@@ -113,7 +116,7 @@ jobs:
           project("mgg")
 
           set(SHADOWHOOK_ENABLE_STATIC ON CACHE BOOL "" FORCE)
-          add_subdirectory("${CMAKE_SOURCE_DIR}/../../../../shadowhook_src/shadowhook" shadowhook_build)
+          add_subdirectory("${CMAKE_SOURCE_DIR}/../../../../shadowhook_src" shadowhook_build)
 
           add_library(mgg SHARED native-lib.cpp)
           target_link_libraries(mgg log dl shadowhook_static)
@@ -318,7 +321,7 @@ jobs:
                       protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                           final Activity act = (Activity) param.thisObject;
                           if (nativeLoaded) {
-                              try { initNativeHooks(); } catch (Throwable t) {}
+                              try { initNativeHooks(); } catch (Throwable t) { XposedBridge.log(t); }
                           }
                           if (gameActivity == act) return;
                           gameActivity = act;
@@ -334,7 +337,7 @@ jobs:
                       } else {
                           XposedHelpers.findAndHookMethod(Activity.class, "onResume", attachHook);
                       }
-                  } catch (Throwable t) {}
+                  } catch (Throwable t) { XposedBridge.log(t); }
               }
 
               private boolean loadNativeLibrary(LoadPackageParam lpparam) {
@@ -351,13 +354,13 @@ jobs:
                           }
                           if (extractAndLoadFromApk(app, modInfo.sourceDir)) return true;
                       }
-                  } catch (Throwable t) {}
+                  } catch (Throwable t) { XposedBridge.log(t); }
 
                   try {
                       if (app != null && lpparam.appInfo != null && lpparam.appInfo.sourceDir != null) {
                           if (extractAndLoadFromApk(app, lpparam.appInfo.sourceDir)) return true;
                       }
-                  } catch (Throwable t) {}
+                  } catch (Throwable t) { XposedBridge.log(t); }
 
                   return false;
               }
@@ -386,7 +389,7 @@ jobs:
                               return true;
                           }
                       }
-                  } catch (Throwable t) {}
+                  } catch (Throwable t) { XposedBridge.log(t); }
                   return false;
               }
 
@@ -420,7 +423,7 @@ jobs:
 
                       toggleButton = btn;
                       activity.addContentView(toggleButton, lp);
-                  } catch (Throwable t) {}
+                  } catch (Throwable t) { XposedBridge.log(t); }
               }
           }
           EOF
@@ -434,3 +437,4 @@ jobs:
         with:
           name: MGG-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
