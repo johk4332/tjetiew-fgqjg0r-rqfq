@@ -1,7 +1,5 @@
 name: Build APK
-
 on: [push, workflow_dispatch]
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -68,7 +66,7 @@ jobs:
                   externalNativeBuild {
                       cmake {
                           cppFlags "-std=c++17 -fno-exceptions"
-                          abiFilters 'arm64-v8a', 'x86_64'
+                          abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
                       }
                   }
               }
@@ -95,15 +93,15 @@ jobs:
           </manifest>
           EOF
 
-          cat <<'EOF' > app/src/main/assets/xposed_init
-          com.mgg.incubator.MainHook
-          EOF
-
           cat <<'EOF' > app/src/main/res/values/strings.xml
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">MGG Menu</string>
           </resources>
+          EOF
+
+          cat <<'EOF' > app/src/main/assets/xposed_init
+          com.mgg.incubator.MainHook
           EOF
 
           cat <<'EOF' > app/src/main/cpp/CMakeLists.txt
@@ -156,11 +154,11 @@ jobs:
 
           import android.app.Activity;
           import android.app.AndroidAppHelper;
+          import android.app.Application;
           import android.content.pm.ApplicationInfo;
           import android.graphics.Color;
           import android.os.Build;
           import android.os.Bundle;
-          import android.util.Log;
           import android.view.Gravity;
           import android.view.View;
           import android.view.ViewGroup;
@@ -179,7 +177,6 @@ jobs:
           import java.util.zip.ZipFile;
 
           public class MainHook implements IXposedHookLoadPackage {
-              private static final String TAG = "MGG_INCUBATOR";
               private boolean autoIncubate = false;
               private boolean nativeLoaded = false;
               private Button toggleButton;
@@ -193,7 +190,7 @@ jobs:
                   if (!"com.kobojo.mutants".equals(lpparam.packageName)) return;
 
                   XposedBridge.log("MGG Incubator: Loaded");
-                  nativeLoaded = loadNativeLibrary();
+                  nativeLoaded = loadNativeLibrary(lpparam);
 
                   XC_MethodHook attachHook = new XC_MethodHook() {
                       @Override
@@ -222,36 +219,71 @@ jobs:
                           XposedHelpers.findAndHookMethod(Activity.class, "onResume", attachHook);
                       }
                   } catch (Throwable t) {
-                      Log.e(TAG, "Hook setup error", t);
                       XposedBridge.log("MGG error: " + t.toString());
                   }
               }
 
-              private boolean loadNativeLibrary() {
-                  try {
-                      ApplicationInfo modInfo = AndroidAppHelper.currentApplication()
-                          .getPackageManager()
-                          .getApplicationInfo("com.mgg.incubator", 0);
+              private boolean loadNativeLibrary(LoadPackageParam lpparam) {
+                  Application app = AndroidAppHelper.currentApplication();
 
-                      if (modInfo.nativeLibraryDir != null) {
-                          File soFile = new File(modInfo.nativeLibraryDir, "libmgg.so");
-                          if (soFile.exists()) {
-                              System.load(soFile.getAbsolutePath());
-                              XposedBridge.log("MGG Native: Loaded from nativeLibraryDir");
+                  try {
+                      System.loadLibrary("mgg");
+                      XposedBridge.log("MGG Native: Loaded via System.loadLibrary");
+                      return true;
+                  } catch (Throwable t) {
+                      XposedBridge.log("MGG Native System.loadLibrary failed: " + t.toString());
+                  }
+
+                  try {
+                      if (app != null) {
+                          ApplicationInfo modInfo = app.getPackageManager()
+                              .getApplicationInfo("com.mgg.incubator", 0);
+
+                          if (modInfo.nativeLibraryDir != null) {
+                              File soFile = new File(modInfo.nativeLibraryDir, "libmgg.so");
+                              if (soFile.exists()) {
+                                  System.load(soFile.getAbsolutePath());
+                                  XposedBridge.log("MGG Native: Loaded from " + soFile.getAbsolutePath());
+                                  return true;
+                              }
+                          }
+
+                          if (extractAndLoadFromApk(app, modInfo.sourceDir)) {
                               return true;
                           }
                       }
+                  } catch (Throwable t) {
+                      XposedBridge.log("MGG Native modInfo lookup error: " + t.toString());
+                  }
 
-                      String abi = (Build.SUPPORTED_64_BIT_ABIS != null && Build.SUPPORTED_64_BIT_ABIS.length > 0)
-                          ? Build.SUPPORTED_64_BIT_ABIS[0]
-                          : Build.SUPPORTED_ABIS[0];
-                      File outDir = new File(AndroidAppHelper.currentApplication().getCacheDir(), "mgg_lib");
-                      if (!outDir.exists()) outDir.mkdirs();
-                      File extractedSo = new File(outDir, "libmgg.so");
+                  try {
+                      if (app != null && lpparam.appInfo != null && lpparam.appInfo.sourceDir != null) {
+                          if (extractAndLoadFromApk(app, lpparam.appInfo.sourceDir)) {
+                              return true;
+                          }
+                      }
+                  } catch (Throwable t) {
+                      XposedBridge.log("MGG Native target APK fallback error: " + t.toString());
+                  }
 
-                      try (ZipFile zipFile = new ZipFile(modInfo.sourceDir)) {
+                  return false;
+              }
+
+              private boolean extractAndLoadFromApk(Application app, String apkPath) {
+                  if (apkPath == null) return false;
+                  File outDir = new File(app.getCacheDir(), "mgg_lib");
+                  if (!outDir.exists() && !outDir.mkdirs()) return false;
+
+                  String[] abis = Build.SUPPORTED_ABIS;
+                  if (abis == null || abis.length == 0) {
+                      abis = new String[]{"arm64-v8a", "armeabi-v7a", "x86_64", "x86"};
+                  }
+
+                  try (ZipFile zipFile = new ZipFile(apkPath)) {
+                      for (String abi : abis) {
                           ZipEntry entry = zipFile.getEntry("lib/" + abi + "/libmgg.so");
                           if (entry != null) {
+                              File extractedSo = new File(outDir, "libmgg_" + abi + ".so");
                               try (InputStream in = zipFile.getInputStream(entry);
                                    FileOutputStream out = new FileOutputStream(extractedSo)) {
                                   byte[] buf = new byte[8192];
@@ -260,14 +292,15 @@ jobs:
                                       out.write(buf, 0, len);
                                   }
                               }
+                              extractedSo.setReadable(true, false);
+                              extractedSo.setExecutable(true, false);
                               System.load(extractedSo.getAbsolutePath());
-                              XposedBridge.log("MGG Native: Extracted and loaded for ABI " + abi);
+                              XposedBridge.log("MGG Native: Extracted (" + abi + ") and loaded from " + extractedSo.getAbsolutePath());
                               return true;
                           }
                       }
                   } catch (Throwable t) {
-                      Log.e(TAG, "Failed to load libmgg.so", t);
-                      XposedBridge.log("MGG Native load error: " + t.toString());
+                      XposedBridge.log("MGG Native extract/load error (" + apkPath + "): " + t.toString());
                   }
                   return false;
               }
@@ -312,14 +345,13 @@ jobs:
                       toggleButton = btn;
                       activity.addContentView(toggleButton, lp);
                   } catch (Throwable t) {
-                      Log.e(TAG, "UI attach error", t);
                       XposedBridge.log("MGG UI error: " + t.toString());
                   }
               }
           }
           EOF
 
-          gradle assembleDebug --stacktrace
+          ./gradlew assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
