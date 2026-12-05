@@ -1,5 +1,7 @@
 name: Build APK
+
 on: [push, workflow_dispatch]
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -351,6 +353,8 @@ jobs:
           }
           EOF
 
+          gradle wrapper --gradle-version 7.5
+          chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
 
       - name: Upload APK
