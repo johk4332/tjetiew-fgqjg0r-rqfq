@@ -1,7 +1,5 @@
 name: Build APK
-
 on: [push, workflow_dispatch]
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -34,26 +32,6 @@ jobs:
           git clone https://github.com/jmpews/Dobby.git dobby_src
           echo "=== Dobby commit ==="
           git -C dobby_src rev-parse HEAD
-          echo "=== DobbyHook signature ==="
-          grep -n "DobbyHook" dobby_src/include/dobby.h || true
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          asm_path = Path("dobby_src/source/TrampolineBridge/ClosureTrampolineBridge/arm64/closure_bridge_arm64.asm")
-          if asm_path.exists():
-              text = asm_path.read_text(encoding="utf-8")
-              text = text.replace(
-                  "adrp x17, common_closure_bridge_handler@PAGE",
-                  "#if defined(__APPLE__)\n  adrp x17, common_closure_bridge_handler@PAGE\n#else\n  adrp x17, common_closure_bridge_handler\n#endif"
-              )
-              text = text.replace(
-                  "add x17, x17, common_closure_bridge_handler@PAGEOFF",
-                  "#if defined(__APPLE__)\n  add x17, x17, common_closure_bridge_handler@PAGEOFF\n#else\n  add x17, x17, :lo12:common_closure_bridge_handler\n#endif"
-              )
-              asm_path.write_text(text, encoding="utf-8")
-              print("Patched closure_bridge_arm64.asm for ELF")
-          PY
 
           cat <<'EOF' > settings.gradle
           include ':app'
@@ -139,6 +117,7 @@ jobs:
           set(DOBBY_DIR "${CMAKE_SOURCE_DIR}/../../../../dobby_src")
 
           set(DOBBY_GENERATE_SHARED OFF CACHE BOOL "" FORCE)
+          set(BUILD_WITH_TRAMPOLINE_ASM OFF CACHE BOOL "" FORCE)
           add_subdirectory("${DOBBY_DIR}" dobby_build)
 
           add_library(mgg SHARED native-lib.cpp)
