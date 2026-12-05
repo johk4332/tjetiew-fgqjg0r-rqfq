@@ -1,7 +1,5 @@
 name: Build APK
-
 on: [push, workflow_dispatch]
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -44,7 +42,6 @@ jobs:
                   classpath 'com.android.tools.build:gradle:7.2.1'
               }
           }
-
           allprojects {
               repositories {
                   google()
@@ -70,12 +67,14 @@ jobs:
 
           dependencies {
               compileOnly 'de.robv.android.xposed:api:82'
+              implementation 'top.canyie.pine:core:0.2.6'
           }
           EOF
 
           cat <<'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
               <application android:label="@string/app_name">
                   <meta-data android:name="xposedmodule" android:value="true" />
                   <meta-data android:name="xposeddescription" android:value="Auto Incubator" />
@@ -92,24 +91,106 @@ jobs:
           package com.mgg.incubator;
 
           import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
           import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.widget.Button;
           import android.widget.Toast;
           import de.robv.android.xposed.IXposedHookLoadPackage;
           import de.robv.android.xposed.XC_MethodHook;
           import de.robv.android.xposed.XposedBridge;
           import de.robv.android.xposed.XposedHelpers;
           import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+          import top.canyie.pine.Pine;
+          import top.canyie.pine.callback.MethodHook;
 
           public class MainHook implements IXposedHookLoadPackage {
+              private boolean autoIncubate = false;
+              private WindowManager windowManager;
+              private Button toggleButton;
+              private Activity gameActivity;
+              
+              private long incCtrl = 0;
+              private long entity = 0;
+              private long gameModel = 0;
+
+              @Override
               public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
                   if (!lpparam.packageName.equals("com.kobojo.mutants")) return;
                   XposedBridge.log("MGG Incubator: Loaded!");
+
                   XposedHelpers.findAndHookMethod("com.unity3d.player.UnityPlayerActivity", lpparam.classLoader, "onCreate", Bundle.class, new XC_MethodHook() {
+                      @Override
                       protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                          Activity act = (Activity) param.thisObject;
-                          act.runOnUiThread(() -> Toast.makeText(act, "MGG Incubator Active", Toast.LENGTH_SHORT).show());
+                          gameActivity = (Activity) param.thisObject;
+                          
+                          // Initialize Pine for native hooking
+                          Pine.ensureInitialized();
+                          
+                          // Hook native function to grab IncubatorController pointer
+                          Pine.hook(Pine.findSymbol("_ZN19IncubatorController20accelerateIncubationEi"), new MethodHook() {
+                              @Override
+                              public void beforeCall(Pine.CallFrame callFrame) {
+                                  if (incCtrl == 0) {
+                                      incCtrl = callFrame.thisObject; 
+                                      XposedBridge.log("MGG: Cached incCtrl " + incCtrl);
+                                  }
+                              }
+                          });
+
+                          // Hook native function to grab Entity and GameModel pointers
+                          Pine.hook(Pine.findSymbol("_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli"), new MethodHook() {
+                              @Override
+                              public void beforeCall(Pine.CallFrame callFrame) {
+                                  if (entity == 0 && (int)callFrame.args[2] >= 0 && (int)callFrame.args[2] <= 2) {
+                                      entity = callFrame.args[0];
+                                      gameModel = callFrame.args[1];
+                                      XposedBridge.log("MGG: Cached entity " + entity + " game " + gameModel);
+                                  }
+                              }
+                          });
+
+                          gameActivity.runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  showMenu();
+                              }
+                          });
                       }
                   });
+              }
+
+              private void showMenu() {
+                  windowManager = (WindowManager) gameActivity.getSystemService(Context.WINDOW_SERVICE);
+                  toggleButton = new Button(gameActivity);
+                  toggleButton.setText("MGG: OFF");
+                  toggleButton.setBackgroundColor(Color.RED);
+                  
+                  WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  );
+                  params.gravity = Gravity.TOP | Gravity.START;
+                  params.x = 50;
+                  params.y = 100;
+
+                  toggleButton.setOnClickListener(new android.view.View.OnClickListener() {
+                      @Override
+                      public void onClick(android.view.View v) {
+                          autoIncubate = !autoIncubate;
+                          toggleButton.setText(autoIncubate ? "MGG: ON" : "MGG: OFF");
+                          toggleButton.setBackgroundColor(autoIncubate ? Color.GREEN : Color.RED);
+                          Toast.makeText(gameActivity, "Auto-Incubator " + (autoIncubate ? "Started" : "Stopped"), Toast.LENGTH_SHORT).show();
+                      }
+                  });
+
+                  windowManager.addView(toggleButton, params);
               }
           }
           EOF
