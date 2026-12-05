@@ -75,7 +75,6 @@ jobs:
               externalNativeBuild {
                   cmake {
                       path "src/main/cpp/CMakeLists.txt"
-                      version "3.22.1"
                   }
               }
           }
@@ -161,8 +160,6 @@ jobs:
           import android.graphics.Color;
           import android.os.Build;
           import android.os.Bundle;
-          import android.os.Handler;
-          import android.os.Looper;
           import android.util.Log;
           import android.view.Gravity;
           import android.view.View;
@@ -187,7 +184,6 @@ jobs:
               private boolean nativeLoaded = false;
               private Button toggleButton;
               private Activity gameActivity;
-              private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
               private native void startNativeLoop();
               private native void stopNativeLoop();
