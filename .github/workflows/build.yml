@@ -12,7 +12,7 @@ jobs:
         java-version: '17'
         distribution: 'temurin'
 
-    - name: Setup Android SDK (Manual)
+    - name: Setup Android SDK
       run: |
         mkdir -p $HOME/android-sdk/cmdline-tools
         cd $HOME/android-sdk/cmdline-tools
@@ -79,8 +79,9 @@ jobs:
     - name: Build with Gradle
       run: |
         export ANDROID_HOME=$HOME/android-sdk
-        gradle wrapper --gradle-version 8.1.1
-        ./gradlew assembleDebug
+        wget -q https://services.gradle.org/distributions/gradle-8.1.1-bin.zip
+        unzip -q gradle-8.1.1-bin.zip
+        ./gradle-8.1.1/bin/gradle assembleDebug
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
