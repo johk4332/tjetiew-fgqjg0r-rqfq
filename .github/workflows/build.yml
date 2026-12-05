@@ -120,13 +120,13 @@ jobs:
           #include <dlfcn.h>
           #include <link.h>
           #include <elf.h>
-          #include <thread>
           #include <unistd.h>
           #include <atomic>
           #include <cstdint>
           #include <cstring>
           #include <cstdio>
           #include <cerrno>
+          #include <ctime>
           #include <mutex>
           #include <sys/mman.h>
 
@@ -137,17 +137,41 @@ jobs:
           typedef bool  (*Accelerate_t)(void* self, int id);
           typedef void* (*GetSpecimen_t)(void* self, void* ent, void* game, int slot);
 
-          Accelerate_t accelerateOrig = nullptr;
-          GetSpecimen_t getSpecimenOrig = nullptr;
+          static Accelerate_t  accelerateFn   = nullptr;   // real function, called directly, NOT hooked
+          static GetSpecimen_t getSpecimenOrig = nullptr;
 
-          void* incCtrl = nullptr;
-          void* entity = nullptr;
-          void* gameModel = nullptr;
-
-          std::atomic<bool> isRunning{false};
+          std::atomic<bool> autoAccelerate{false};
           std::atomic<bool> hooksInitialized{false};
-          std::atomic<int> loopGen{0};
           static std::mutex initMutex;
+          static thread_local bool inHook = false;
+          static std::atomic<int> sightings{0};
+
+          static int64_t nowMs() {
+              timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+              return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+          }
+
+          static const int64_t THROTTLE_MS = 5000;
+          struct Seen { int id; int64_t t; };
+          static Seen seen[16];
+          static std::mutex seenMu;
+
+          static bool shouldAccelerate(int id) {
+              int64_t now = nowMs();
+              std::lock_guard<std::mutex> l(seenMu);
+              for (int i = 0; i < 16; i++) {
+                  if (seen[i].id == id) {
+                      if (now - seen[i].t < THROTTLE_MS) return false;
+                      seen[i].t = now;
+                      return true;
+                  }
+              }
+              int slot = 0;
+              for (int i = 1; i < 16; i++) if (seen[i].t < seen[slot].t) slot = i;
+              seen[slot].id = id;
+              seen[slot].t = now;
+              return true;
+          }
 
           struct SymQuery { const char* lib; const char* sym; void* result; bool libFound; };
 
@@ -208,13 +232,12 @@ jobs:
               const size_t JMP = 12;
               if (!target) { LOGW("%s: symbol not found", name); return false; }
               if (memcmp(target, expected, cut) != 0) {
-                  LOGW("%s: prologue mismatch (game updated?), not patching", name);
+                  LOGW("%s: prologue mismatch", name);
                   return false;
               }
-
               uint8_t* tramp = (uint8_t*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-              if (tramp == MAP_FAILED) { LOGW("%s: trampoline mmap failed errno=%d", name, errno); return false; }
+              if (tramp == MAP_FAILED) { LOGW("%s: mmap failed errno=%d", name, errno); return false; }
               memcpy(tramp, target, cut);
               writeJump(tramp + cut, (uintptr_t)target + cut);
               __builtin___clear_cache((char*)tramp, (char*)tramp + cut + JMP);
@@ -223,7 +246,7 @@ jobs:
               uintptr_t start = (uintptr_t)target & ~(ps - 1);
               uintptr_t end = ((uintptr_t)target + cut + ps - 1) & ~(ps - 1);
               if (mprotect((void*)start, end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-                  LOGW("%s: mprotect RWX failed errno=%d", name, errno);
+                  LOGW("%s: mprotect failed errno=%d", name, errno);
                   munmap(tramp, 4096);
                   return false;
               }
@@ -237,22 +260,22 @@ jobs:
               return true;
           }
 
-          bool AccelerateHook(void* self, int id) {
-              if (self) {
-                  if (!incCtrl) LOGI("Captured IncubatorController %p", self);
-                  incCtrl = self;
-              }
-              return accelerateOrig ? accelerateOrig(self, id) : false;
-          }
-
           void* GetSpecimenHook(void* self, void* ent, void* game, int slot) {
-              if (self && ent && game) {
-                  if (!entity) LOGI("Captured entity %p, gameModel %p", ent, game);
-                  incCtrl = self;
-                  entity = ent;
-                  gameModel = game;
+              void* specimen = getSpecimenOrig ? getSpecimenOrig(self, ent, game, slot) : nullptr;
+              if (!specimen || inHook || !autoAccelerate.load() || !accelerateFn) return specimen;
+              if ((uintptr_t)specimen < 0x10000 || ((uintptr_t)specimen & 7)) return specimen;
+
+              int realId = *(int*)((uintptr_t)specimen + 0xB8);
+              if (sightings.fetch_add(1) < 20)
+                  LOGI("lookup slot=%d specimen=%p id=%d", slot, specimen, realId);
+
+              if (realId > 0 && shouldAccelerate(realId)) {
+                  inHook = true;
+                  LOGI("accelerate slot=%d id=%d", slot, realId);
+                  accelerateFn(self, realId);
+                  inHook = false;
               }
-              return getSpecimenOrig ? getSpecimenOrig(self, ent, game, slot) : nullptr;
+              return specimen;
           }
 
           void initHooksInternal() {
@@ -261,10 +284,7 @@ jobs:
 
               bool found = false;
               void* accelAddr = findGameSymbol("_ZN19IncubatorController20accelerateIncubationEi", &found);
-              if (!found) {
-                  LOGW("Game lib not mapped yet, will retry");
-                  return;
-              }
+              if (!found) { LOGW("Game lib not mapped yet"); return; }
               void* specAddr = findGameSymbol("_ZN19IncubatorController20getSpecimenInCapsuleERKN4TBMM14RawEntityModelERK16MutantsGameModeli", nullptr);
 
               static const uint8_t ACCEL_PROLOGUE[12] = {
@@ -273,53 +293,29 @@ jobs:
                   0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,
                   0x48,0x81,0xEC,0x60,0x01,0x00,0x00 };
 
-              if (!accelerateOrig)
-                  installHook("accelerateIncubation", accelAddr, (void*)AccelerateHook,
-                              ACCEL_PROLOGUE, sizeof(ACCEL_PROLOGUE), (void**)&accelerateOrig);
+              if (!accelerateFn) {
+                  if (accelAddr && memcmp(accelAddr, ACCEL_PROLOGUE, sizeof(ACCEL_PROLOGUE)) == 0) {
+                      accelerateFn = (Accelerate_t)accelAddr;
+                      LOGI("accelerateIncubation located");
+                  } else {
+                      LOGW("accelerateIncubation missing or prologue mismatch");
+                  }
+              }
               if (!getSpecimenOrig)
                   installHook("getSpecimenInCapsule", specAddr, (void*)GetSpecimenHook,
                               SPEC_PROLOGUE, sizeof(SPEC_PROLOGUE), (void**)&getSpecimenOrig);
 
-              if (accelerateOrig && getSpecimenOrig) {
+              if (accelerateFn && getSpecimenOrig) {
                   hooksInitialized.store(true);
-                  LOGI("Both hooks ready");
-              }
-          }
-
-          void AutoLoop(int gen) {
-              while (isRunning.load() && loopGen.load() == gen) {
-                  if (!hooksInitialized.load()) initHooksInternal();
-
-                  if (incCtrl && entity && gameModel && getSpecimenOrig && accelerateOrig) {
-                      for (int slot = 0; slot <= 2; slot++) {
-                          void* specimen = getSpecimenOrig(incCtrl, entity, gameModel, slot);
-                          int realId = specimen ? *(int*)((uintptr_t)specimen + 0xB8) : -1;
-                          LOGI("slot %d specimen=%p id=%d", slot, specimen, realId);
-                          if (specimen && realId > 0) {
-                              LOGI("Accelerating slot %d id %d", slot, realId);
-                              accelerateOrig(incCtrl, realId);
-                          }
-                      }
-                  } else {
-                      LOGW("Waiting for pointers: incCtrl=%p entity=%p gameModel=%p", incCtrl, entity, gameModel);
-                  }
-                  sleep(5);
+                  LOGI("Ready");
               }
           }
 
           extern "C" JNIEXPORT void JNICALL
-          Java_com_mgg_incubator_MainHook_startNativeLoop(JNIEnv*, jobject) {
-              LOGI("Native Loop started!");
-              if (!isRunning.exchange(true)) {
-                  int gen = ++loopGen;
-                  std::thread(AutoLoop, gen).detach();
-              }
-          }
-
-          extern "C" JNIEXPORT void JNICALL
-          Java_com_mgg_incubator_MainHook_stopNativeLoop(JNIEnv*, jobject) {
-              LOGI("Native Loop stopped!");
-              isRunning.store(false);
+          Java_com_mgg_incubator_MainHook_setAutoAccelerate(JNIEnv*, jobject, jboolean on) {
+              autoAccelerate.store(on);
+              LOGI("Auto-acceleration %s", on ? "ON" : "OFF");
+              initHooksInternal();
           }
 
           extern "C" JNIEXPORT void JNICALL
@@ -362,8 +358,7 @@ jobs:
               private Button toggleButton;
               private Activity gameActivity;
 
-              private native void startNativeLoop();
-              private native void stopNativeLoop();
+              private native void setAutoAccelerate(boolean on);
               private native void initNativeHooks();
 
               @Override
@@ -479,9 +474,7 @@ jobs:
                           autoIncubate = !autoIncubate;
                           toggleButton.setText(autoIncubate ? "MGG: ON" : "MGG: OFF");
                           toggleButton.setBackgroundColor(autoIncubate ? Color.GREEN : Color.RED);
-
-                          if (autoIncubate) startNativeLoop();
-                          else stopNativeLoop();
+                          setAutoAccelerate(autoIncubate);
                       });
 
                       toggleButton = btn;
