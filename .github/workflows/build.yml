@@ -107,7 +107,7 @@ jobs:
           EOF
 
           cat <<'EOF' > app/src/main/cpp/CMakeLists.txt
-          cmake_minimum_required(VERSION 3.22.1)
+          cmake_minimum_required(VERSION 3.18)
           project("mgg")
           add_library(mgg SHARED native-lib.cpp)
           target_link_libraries(mgg log dl)
@@ -319,8 +319,7 @@ jobs:
           }
           EOF
 
-          gradle wrapper --gradle-version 7.5
-          ./gradlew assembleDebug --stacktrace
+          gradle assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
