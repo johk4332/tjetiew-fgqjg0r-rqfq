@@ -377,33 +377,36 @@ jobs:
               private boolean loadNativeLibrary(LoadPackageParam lpparam) {
                   try {
                       Application app = AndroidAppHelper.currentApplication();
-                      if (app != null) {
-                          ApplicationInfo modInfo = app.getPackageManager().getApplicationInfo("com.mgg.incubator", 0);
-                          if (modInfo.nativeLibraryDir != null) {
-                              File soFile = new File(modInfo.nativeLibraryDir, "libmgg.so");
-                              if (soFile.exists()) {
-                                  System.load(soFile.getAbsolutePath());
-                                  XposedBridge.log("MGG: Loaded from module nativeLibraryDir");
-                                  return true;
-                              }
-                          }
+                      if (app == null) return false;
 
-                          try (ZipFile zipFile = new ZipFile(modInfo.sourceDir)) {
-                              for (String abi : Build.SUPPORTED_ABIS) {
-                                  ZipEntry entry = zipFile.getEntry("lib/" + abi + "/libmgg.so");
-                                  if (entry != null) {
-                                      File extractedSo = new File(app.getCacheDir(), "libmgg.so");
-                                      try (InputStream in = zipFile.getInputStream(entry); FileOutputStream out = new FileOutputStream(extractedSo)) {
-                                          byte[] buf = new byte[8192];
-                                          int len;
-                                          while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
-                                      }
-                                      extractedSo.setReadable(true, false);
-                                      extractedSo.setExecutable(true, false);
-                                      System.load(extractedSo.getAbsolutePath());
-                                      XposedBridge.log("MGG: Extracted from module APK and loaded");
-                                      return true;
+                      ApplicationInfo modInfo = app.getPackageManager().getApplicationInfo("com.mgg.incubator", 0);
+                      if (modInfo.nativeLibraryDir != null) {
+                          File soFile = new File(modInfo.nativeLibraryDir, "libmgg.so");
+                          if (soFile.exists()) {
+                              System.load(soFile.getAbsolutePath());
+                              XposedBridge.log("MGG: Loaded from module nativeLibraryDir");
+                              return true;
+                          }
+                      }
+
+                      File tmpDir = new File("/data/local/tmp");
+                      if (!tmpDir.exists() || !tmpDir.canWrite()) tmpDir = app.getFilesDir();
+
+                      try (ZipFile zipFile = new ZipFile(modInfo.sourceDir)) {
+                          for (String abi : Build.SUPPORTED_ABIS) {
+                              ZipEntry entry = zipFile.getEntry("lib/" + abi + "/libmgg.so");
+                              if (entry != null) {
+                                  File extractedSo = new File(tmpDir, "libmgg_" + abi + ".so");
+                                  try (InputStream in = zipFile.getInputStream(entry); FileOutputStream out = new FileOutputStream(extractedSo)) {
+                                      byte[] buf = new byte[8192];
+                                      int len;
+                                      while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
                                   }
+                                  extractedSo.setReadable(true, false);
+                                  extractedSo.setExecutable(true, false);
+                                  System.load(extractedSo.getAbsolutePath());
+                                  XposedBridge.log("MGG: Extracted to " + extractedSo.getAbsolutePath());
+                                  return true;
                               }
                           }
                       }
