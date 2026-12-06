@@ -157,6 +157,9 @@ jobs:
           static thread_local bool inHook = false;
           static std::atomic<int> sightings{0};
 
+          static std::atomic<int> pendingAccelId{0};
+          static std::atomic<void*> pendingAccelCtrl{nullptr};
+
           static int myTid() { return (int)syscall(SYS_gettid); }
 
           static int64_t nowMs() {
@@ -281,6 +284,16 @@ jobs:
           }
 
           void* GetSpecimenHook(void* ent, void* game, int slot) {
+              int pid = pendingAccelId.exchange(0);
+              void* pctrl = pendingAccelCtrl.exchange(nullptr);
+              if (pid > 0 && pctrl && accelerateOrig && !inHook) {
+                  inHook = true;
+                  LOGI("deferred accelerate(ctrl=%p, id=%d) on tid=%d", pctrl, pid, myTid());
+                  bool r = accelerateOrig(pctrl, pid);
+                  inHook = false;
+                  LOGI("deferred accelerate returned %d", (int)r);
+              }
+
               void* specimen = getSpecimenOrig ? getSpecimenOrig(ent, game, slot) : nullptr;
               if (!specimen || inHook || !autoAccelerate.load() || !accelerateOrig) return specimen;
               if ((uintptr_t)specimen < 0x10000 || ((uintptr_t)specimen & 7)) return specimen;
@@ -290,10 +303,12 @@ jobs:
 
               int realId = *(int*)((uintptr_t)specimen + 0xB8);
               if (sightings.fetch_add(1) < 20)
-                  LOGI("lookup slot=%d id=%d", slot, realId);
+                  LOGI("lookup slot=%d id=%d tid=%d", slot, realId, myTid());
 
               if (realId > 0 && shouldAccelerate(realId)) {
-                  LOGI("TEST: would accelerate slot=%d id=%d (DISABLED)", slot, realId);
+                  pendingAccelId.store(realId);
+                  pendingAccelCtrl.store(ctrl);
+                  LOGI("queued accelerate for next frame: slot=%d id=%d", slot, realId);
               }
               return specimen;
           }
@@ -322,7 +337,7 @@ jobs:
 
               if (accelerateOrig && getSpecimenOrig) {
                   hooksInitialized.store(true);
-                  LOGI("Ready (TEST BUILD: accelerate disabled)");
+                  LOGI("Ready");
               }
           }
 
@@ -336,7 +351,7 @@ jobs:
           extern "C" JNIEXPORT void JNICALL
           Java_com_mgg_incubator_MainHook_initNativeHooks(JNIEnv*, jobject) {
               static std::atomic<bool> announced{false};
-              if (!announced.exchange(true)) LOGI("MGG build: TEST-NO-ACCEL");
+              if (!announced.exchange(true)) LOGI("MGG build: DEFERRED");
               initHooksInternal();
           }
           EOF
