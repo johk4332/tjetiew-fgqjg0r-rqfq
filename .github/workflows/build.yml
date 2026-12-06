@@ -157,8 +157,8 @@ jobs:
           static thread_local bool inHook = false;
           static std::atomic<int> sightings{0};
 
-          static std::atomic<int> pendingAccelId{0};
-          static std::atomic<void*> pendingAccelCtrl{nullptr};
+          static std::atomic<int64_t> lastDeferredTime{0};
+          static const int64_t DEFERRED_COOLDOWN_MS = 2000;
 
           static int myTid() { return (int)syscall(SYS_gettid); }
 
@@ -283,15 +283,31 @@ jobs:
               return accelerateOrig ? accelerateOrig(ctrl, id) : false;
           }
 
+          static std::atomic<int> pendingSlot{-1};
+          static std::atomic<int> pendingId{0};
+          static std::atomic<void*> pendingCtrl{nullptr};
+
           void* GetSpecimenHook(void* ent, void* game, int slot) {
-              int pid = pendingAccelId.exchange(0);
-              void* pctrl = pendingAccelCtrl.exchange(nullptr);
-              if (pid > 0 && pctrl && accelerateOrig && !inHook) {
-                  inHook = true;
-                  LOGI("deferred accelerate(ctrl=%p, id=%d) on tid=%d", pctrl, pid, myTid());
-                  bool r = accelerateOrig(pctrl, pid);
-                  inHook = false;
-                  LOGI("deferred accelerate returned %d", (int)r);
+              int pslot = pendingSlot.exchange(-1);
+              int pid = pendingId.exchange(0);
+              void* pctrl = pendingCtrl.exchange(nullptr);
+
+              if (pslot >= 0 && pid > 0 && pctrl && accelerateOrig && !inHook) {
+                  int64_t now = nowMs();
+                  int64_t last = lastDeferredTime.load();
+                  if (now - last > DEFERRED_COOLDOWN_MS) {
+                      if (lastDeferredTime.compare_exchange_strong(last, now)) {
+                          inHook = true;
+                          LOGI("deferred accelerate for slot=%d id=%d (tid=%d)", pslot, pid, myTid());
+                          bool r = accelerateOrig(pctrl, pid);
+                          inHook = false;
+                          LOGI("deferred accelerate returned %d", (int)r);
+                      }
+                  } else {
+                      pendingSlot.store(pslot);
+                      pendingId.store(pid);
+                      pendingCtrl.store(pctrl);
+                  }
               }
 
               void* specimen = getSpecimenOrig ? getSpecimenOrig(ent, game, slot) : nullptr;
@@ -301,13 +317,16 @@ jobs:
               void* ctrl = incCtrl.load();
               if (!ctrl) return specimen;
 
+              if (pendingSlot.load() != -1) return specimen;
+
               int realId = *(int*)((uintptr_t)specimen + 0xB8);
               if (sightings.fetch_add(1) < 20)
                   LOGI("lookup slot=%d id=%d tid=%d", slot, realId, myTid());
 
               if (realId > 0 && shouldAccelerate(realId)) {
-                  pendingAccelId.store(realId);
-                  pendingAccelCtrl.store(ctrl);
+                  pendingSlot.store(slot);
+                  pendingId.store(realId);
+                  pendingCtrl.store(ctrl);
                   LOGI("queued accelerate for next frame: slot=%d id=%d", slot, realId);
               }
               return specimen;
@@ -337,7 +356,7 @@ jobs:
 
               if (accelerateOrig && getSpecimenOrig) {
                   hooksInitialized.store(true);
-                  LOGI("Ready");
+                  LOGI("Ready (Sequential Mode)");
               }
           }
 
@@ -351,7 +370,7 @@ jobs:
           extern "C" JNIEXPORT void JNICALL
           Java_com_mgg_incubator_MainHook_initNativeHooks(JNIEnv*, jobject) {
               static std::atomic<bool> announced{false};
-              if (!announced.exchange(true)) LOGI("MGG build: DEFERRED");
+              if (!announced.exchange(true)) LOGI("MGG build: SEQUENTIAL");
               initHooksInternal();
           }
           EOF
