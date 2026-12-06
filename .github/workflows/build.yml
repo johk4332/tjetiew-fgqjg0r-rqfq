@@ -115,12 +115,20 @@ jobs:
           EOF
 
           cat <<'EOF' > app/src/main/cpp/native-lib.cpp
+          #ifndef _GNU_SOURCE
+          #define _GNU_SOURCE
+          #endif
           #include <jni.h>
           #include <android/log.h>
           #include <dlfcn.h>
           #include <link.h>
           #include <elf.h>
           #include <unistd.h>
+          #include <signal.h>
+          #include <ucontext.h>
+          #include <sys/syscall.h>
+          #include <sys/prctl.h>
+          #include <sys/mman.h>
           #include <atomic>
           #include <cstdint>
           #include <cstring>
@@ -128,7 +136,6 @@ jobs:
           #include <cerrno>
           #include <ctime>
           #include <mutex>
-          #include <sys/mman.h>
 
           #define LOG_TAG "MGG_NATIVE"
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -137,7 +144,7 @@ jobs:
           typedef bool  (*Accelerate_t)(void* self, int id);
           typedef void* (*GetSpecimen_t)(void* self, void* ent, void* game, int slot);
 
-          static Accelerate_t  accelerateFn   = nullptr;   // real function, called directly, NOT hooked
+          static Accelerate_t  accelerateFn    = nullptr;   // real function, called directly, NOT hooked
           static GetSpecimen_t getSpecimenOrig = nullptr;
 
           std::atomic<bool> autoAccelerate{false};
@@ -146,33 +153,109 @@ jobs:
           static thread_local bool inHook = false;
           static std::atomic<int> sightings{0};
 
-          static int64_t nowMs() {
-              timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-              return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+          // ---------------------------------------------------------------
+          // Diagnostics helpers
+          // ---------------------------------------------------------------
+          static int myTid() { return (int)syscall(SYS_gettid); }
+
+          static void describeAddr(const char* tag, uintptr_t addr) {
+              Dl_info info;
+              if (dladdr((void*)addr, &info) && info.dli_fname) {
+                  LOGW("%s %p = %s+0x%lx  sym=%s", tag, (void*)addr, info.dli_fname,
+                       (unsigned long)(addr - (uintptr_t)info.dli_fbase),
+                       info.dli_sname ? info.dli_sname : "?");
+              } else {
+                  LOGW("%s %p (no module)", tag, (void*)addr);
+              }
           }
 
-          static const int64_t THROTTLE_MS = 5000;
-          struct Seen { int id; int64_t t; };
-          static Seen seen[16];
-          static std::mutex seenMu;
+          static void dumpBytes(const char* name, void* addr, int n) {
+              if (!addr) { LOGI("%s @NULL", name); return; }
+              for (int off = 0; off < n; off += 32) {
+                  char buf[32 * 3 + 1];
+                  int m = (n - off) < 32 ? (n - off) : 32;
+                  for (int i = 0; i < m; i++) snprintf(buf + i * 3, 4, "%02X ", ((uint8_t*)addr)[off + i]);
+                  buf[m * 3] = '\0';
+                  LOGI("%s +0x%02x: %s", name, off, buf);
+              }
+          }
 
-          static bool shouldAccelerate(int id) {
-              int64_t now = nowMs();
-              std::lock_guard<std::mutex> l(seenMu);
-              for (int i = 0; i < 16; i++) {
-                  if (seen[i].id == id) {
-                      if (now - seen[i].t < THROTTLE_MS) return false;
-                      seen[i].t = now;
-                      return true;
+          // ---------------------------------------------------------------
+          // Signal logger: logs the fault, then chains to the previous handler
+          // (the game's own handler), so game behaviour is unchanged.
+          // ---------------------------------------------------------------
+          static struct sigaction oldActs[NSIG];
+          static bool oldActsValid[NSIG];
+          static std::atomic<int> sigLogCount{0};
+          static const int kSigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE };
+
+          static void crashHandler(int sig, siginfo_t* si, void* uctx) {
+              if (sigLogCount.fetch_add(1) < 6) {
+                  LOGW("=== SIGNAL %d code=%d fault_addr=%p tid=%d ===",
+                       sig, si ? si->si_code : -1, si ? si->si_addr : nullptr, myTid());
+          #if defined(__x86_64__)
+                  ucontext_t* uc = (ucontext_t*)uctx;
+                  // x86_64 gregs order: R8..R15=0..7, RDI=8, RSI=9, RBP=10, RBX=11,
+                  // RDX=12, RAX=13, RCX=14, RSP=15, RIP=16
+                  uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[16];
+                  uintptr_t rsp = (uintptr_t)uc->uc_mcontext.gregs[15];
+                  describeAddr("RIP", rip);
+                  LOGW("RAX=%llx RBX=%llx RCX=%llx RDX=%llx RSI=%llx RDI=%llx",
+                       (unsigned long long)uc->uc_mcontext.gregs[13], (unsigned long long)uc->uc_mcontext.gregs[11],
+                       (unsigned long long)uc->uc_mcontext.gregs[14], (unsigned long long)uc->uc_mcontext.gregs[12],
+                       (unsigned long long)uc->uc_mcontext.gregs[9],  (unsigned long long)uc->uc_mcontext.gregs[8]);
+                  // Poor-man's backtrace: return addresses on the stack that land in the game or our lib
+                  if (rsp > 0x10000 && (rsp & 7) == 0) {
+                      int shown = 0;
+                      for (int i = 0; i < 160 && shown < 14; i++) {
+                          uintptr_t v = ((uintptr_t*)rsp)[i];
+                          Dl_info info;
+                          if (v > 0x10000 && dladdr((void*)v, &info) && info.dli_fname &&
+                              (strstr(info.dli_fname, "libmutants_android_game") || strstr(info.dli_fname, "libmgg"))) {
+                              describeAddr("  stack", v);
+                              shown++;
+                          }
+                      }
+                  }
+          #endif
+              }
+
+              // chain to the previous handler
+              if (sig > 0 && sig < NSIG && oldActsValid[sig]) {
+                  const struct sigaction& old = oldActs[sig];
+                  if (old.sa_flags & SA_SIGINFO) {
+                      if (old.sa_sigaction) { old.sa_sigaction(sig, si, uctx); return; }
+                  } else if (old.sa_handler == SIG_IGN) {
+                      return;
+                  } else if (old.sa_handler != SIG_DFL && old.sa_handler != nullptr) {
+                      old.sa_handler(sig);
+                      return;
                   }
               }
-              int slot = 0;
-              for (int i = 1; i < 16; i++) if (seen[i].t < seen[slot].t) slot = i;
-              seen[slot].id = id;
-              seen[slot].t = now;
-              return true;
+              signal(sig, SIG_DFL);   // returning re-runs the fault and takes the default action
           }
 
+          static void installSignalLogger() {
+              for (int s : kSigs) {
+                  struct sigaction cur;
+                  if (sigaction(s, nullptr, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) &&
+                      cur.sa_sigaction == crashHandler) continue;   // already first in line
+                  struct sigaction sa;
+                  memset(&sa, 0, sizeof(sa));
+                  sa.sa_sigaction = crashHandler;
+                  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+                  sigemptyset(&sa.sa_mask);
+                  struct sigaction old;
+                  if (sigaction(s, &sa, &old) == 0) {
+                      oldActs[s] = old;
+                      oldActsValid[s] = true;
+                  }
+              }
+          }
+
+          // ---------------------------------------------------------------
+          // Symbol lookup across linker namespaces
+          // ---------------------------------------------------------------
           struct SymQuery { const char* lib; const char* sym; void* result; bool libFound; };
 
           static int phdrCb(struct dl_phdr_info* info, size_t, void* data) {
@@ -221,6 +304,9 @@ jobs:
               return q.result;
           }
 
+          // ---------------------------------------------------------------
+          // Inline hook (x86_64): mov rax, imm64; jmp rax
+          // ---------------------------------------------------------------
           static void writeJump(uint8_t* at, uintptr_t dest) {
               at[0] = 0x48; at[1] = 0xB8;
               memcpy(at + 2, &dest, 8);
@@ -254,9 +340,24 @@ jobs:
               if (cut > JMP) memset((uint8_t*)target + JMP, 0x90, cut - JMP);
               __builtin___clear_cache((char*)target, (char*)target + cut);
               mprotect((void*)start, end - start, PROT_READ | PROT_EXEC);
-
               *origOut = tramp;
               LOGI("%s hooked", name);
+              return true;
+          }
+
+          // ---------------------------------------------------------------
+          // Diagnostic policy: accelerate each specimen id at most ONCE per
+          // process, so a single call produces a single clean crash log.
+          // ---------------------------------------------------------------
+          struct Seen { int id; };
+          static Seen seen[32];
+          static int seenCount = 0;
+          static std::mutex seenMu;
+
+          static bool shouldAccelerate(int id) {
+              std::lock_guard<std::mutex> l(seenMu);
+              for (int i = 0; i < seenCount; i++) if (seen[i].id == id) return false;
+              if (seenCount < 32) seen[seenCount++].id = id;
               return true;
           }
 
@@ -267,13 +368,23 @@ jobs:
 
               int realId = *(int*)((uintptr_t)specimen + 0xB8);
               if (sightings.fetch_add(1) < 20)
-                  LOGI("lookup slot=%d specimen=%p id=%d", slot, specimen, realId);
+                  LOGI("lookup slot=%d specimen=%p id=%d tid=%d", slot, specimen, realId, myTid());
 
               if (realId > 0 && shouldAccelerate(realId)) {
+                  installSignalLogger();   // make sure we are first in line before the risky call
+
+                  char tname[32] = "?";
+                  prctl(PR_GET_NAME, tname);
+                  LOGI("calling accelerate(self=%p, id=%d) tid=%d pid=%d thread='%s'",
+                       self, realId, myTid(), (int)getpid(), tname);
+                  if ((uintptr_t)self > 0x10000 && ((uintptr_t)self & 7) == 0) {
+                      describeAddr("  self.vtable", *(uintptr_t*)self);
+                  }
+
                   inHook = true;
-                  LOGI("accelerate slot=%d id=%d", slot, realId);
-                  accelerateFn(self, realId);
+                  bool r = accelerateFn(self, realId);
                   inHook = false;
+                  LOGI("accelerate returned %d", (int)r);
               }
               return specimen;
           }
@@ -297,6 +408,8 @@ jobs:
                   if (accelAddr && memcmp(accelAddr, ACCEL_PROLOGUE, sizeof(ACCEL_PROLOGUE)) == 0) {
                       accelerateFn = (Accelerate_t)accelAddr;
                       LOGI("accelerateIncubation located");
+                      describeAddr("accelerateIncubation", (uintptr_t)accelAddr);
+                      dumpBytes("accelerateIncubation", accelAddr, 192);   // read BEFORE anything else touches it
                   } else {
                       LOGW("accelerateIncubation missing or prologue mismatch");
                   }
@@ -304,6 +417,8 @@ jobs:
               if (!getSpecimenOrig)
                   installHook("getSpecimenInCapsule", specAddr, (void*)GetSpecimenHook,
                               SPEC_PROLOGUE, sizeof(SPEC_PROLOGUE), (void**)&getSpecimenOrig);
+
+              installSignalLogger();
 
               if (accelerateFn && getSpecimenOrig) {
                   hooksInitialized.store(true);
@@ -320,6 +435,8 @@ jobs:
 
           extern "C" JNIEXPORT void JNICALL
           Java_com_mgg_incubator_MainHook_initNativeHooks(JNIEnv*, jobject) {
+              static std::atomic<bool> announced{false};
+              if (!announced.exchange(true)) LOGI("MGG build: DIAG-SIGLOG");
               initHooksInternal();
           }
           EOF
