@@ -157,8 +157,11 @@ jobs:
           static thread_local bool inHook = false;
           static std::atomic<int> sightings{0};
 
+          static std::atomic<int> pendingSlot{-1};
+          static std::atomic<int> pendingId{0};
+          static std::atomic<void*> pendingCtrl{nullptr};
           static std::atomic<int64_t> lastDeferredTime{0};
-          static const int64_t DEFERRED_COOLDOWN_MS = 2000;
+          static const int64_t DEFERRED_COOLDOWN_MS = 3000;
 
           static int myTid() { return (int)syscall(SYS_gettid); }
 
@@ -236,7 +239,7 @@ jobs:
                                   const uint8_t* expected, size_t cut, void** origOut) {
               const size_t JMP = 12;
               if (!target) { LOGW("%s: symbol not found", name); return false; }
-              if (memcmp(target, expected, cut) != 0) {
+              if (expected && memcmp(target, expected, cut) != 0) {
                   LOGW("%s: prologue mismatch", name);
                   return false;
               }
@@ -283,10 +286,6 @@ jobs:
               return accelerateOrig ? accelerateOrig(ctrl, id) : false;
           }
 
-          static std::atomic<int> pendingSlot{-1};
-          static std::atomic<int> pendingId{0};
-          static std::atomic<void*> pendingCtrl{nullptr};
-
           void* GetSpecimenHook(void* ent, void* game, int slot) {
               int pslot = pendingSlot.exchange(-1);
               int pid = pendingId.exchange(0);
@@ -327,7 +326,7 @@ jobs:
                   pendingSlot.store(slot);
                   pendingId.store(realId);
                   pendingCtrl.store(ctrl);
-                  LOGI("queued accelerate for next frame: slot=%d id=%d", slot, realId);
+                  LOGI("queued accelerate for next cycle: slot=%d id=%d", slot, realId);
               }
               return specimen;
           }
@@ -356,7 +355,7 @@ jobs:
 
               if (accelerateOrig && getSpecimenOrig) {
                   hooksInitialized.store(true);
-                  LOGI("Ready (Sequential Mode)");
+                  LOGI("Ready (Deferred Mode)");
               }
           }
 
@@ -370,7 +369,7 @@ jobs:
           extern "C" JNIEXPORT void JNICALL
           Java_com_mgg_incubator_MainHook_initNativeHooks(JNIEnv*, jobject) {
               static std::atomic<bool> announced{false};
-              if (!announced.exchange(true)) LOGI("MGG build: SEQUENTIAL");
+              if (!announced.exchange(true)) LOGI("MGG build: DEFERRED");
               initHooksInternal();
           }
           EOF
